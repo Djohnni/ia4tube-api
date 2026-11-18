@@ -29,7 +29,8 @@ import br.com.ia4tube.app.R
 import br.com.ia4tube.app.feature.home.PremiumHomePalette
 
 internal const val GUEST_ASSISTANT_REPLY =
-    "Com a iA4tube, publicar fica muito mais fácil. Toque em Criar conta e descubra!"
+    "Você manda a foto. A iA4tube cria o post e publica no dia que você escolher.\n\n" +
+        "Toque em Criar conta e teste até 3 artes grátis ao conectar seu Instagram profissional."
 
 /** Local visitor presentation only: no token, client, view model, upload or production request. */
 @Composable
