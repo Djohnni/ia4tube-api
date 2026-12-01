@@ -21,6 +21,7 @@ import br.com.ia4tube.app.data.models.CompanyGraphicMaterialsListResponse
 import br.com.ia4tube.app.data.models.CompanyGraphicMaterialsPlan
 import br.com.ia4tube.app.data.models.CreateArtEmpresaRequest
 import br.com.ia4tube.app.data.models.CreateOrderResponse
+import br.com.ia4tube.app.data.models.DEFAULT_STORY_PACKAGE_QUANTITY
 import br.com.ia4tube.app.data.models.DownloadedFile
 import br.com.ia4tube.app.data.models.DownloadedImage
 import br.com.ia4tube.app.data.models.FootballOrderRequest
@@ -197,6 +198,8 @@ class IA4TubeApiClient(
             .build()
 
         executeJson(request) { json ->
+            val storyPackage = json.optJSONObject("pacote_stories")
+                ?: json.optJSONObject("billing")?.optJSONObject("pacote_stories")
             MeResponse(
                 nomeTime = json.optString("nome_time"),
                 saldo = json.optDouble("saldo", 0.0),
@@ -221,7 +224,9 @@ class IA4TubeApiClient(
                 carrosseisCiclo = json.optionalString("carrosseis_ciclo"),
                 quotaVersion = json.optInt("quotaVersion", 0),
                 storiesAvulsosRestantes = json.optInt("stories_avulsos_restantes", 0).coerceAtLeast(0),
-                videosMensaisRestantes = json.optJSONObject("videoQuota")?.optInt("remaining", 0)?.coerceAtLeast(0) ?: 0
+                videosMensaisRestantes = json.optJSONObject("videoQuota")?.optInt("remaining", 0)?.coerceAtLeast(0) ?: 0,
+                storyPackageQuantity = storyPackage?.optInt("quantity")
+                    ?.takeIf { it == DEFAULT_STORY_PACKAGE_QUANTITY || it == 10 } ?: DEFAULT_STORY_PACKAGE_QUANTITY
             )
         }
     }

@@ -39,15 +39,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import br.com.ia4tube.app.R
 import br.com.ia4tube.app.core.camera.CameraImageStore
 import br.com.ia4tube.app.data.repository.authenticatedAccountFromJwt
 import br.com.ia4tube.app.feature.home.PremiumHomePalette
 import br.com.ia4tube.app.feature.calendar.CalendarAlertDialog
+import kotlinx.coroutines.delay
 
 @Composable
-internal fun AssistantHome(palette:PremiumHomePalette,token:()->String,onPosts:()->Unit,onProfile:()->Unit,onPlans:()->Unit,onCalendar:()->Unit) {
+internal fun AssistantHome(palette:PremiumHomePalette,token:()->String,onPosts:()->Unit,onProfile:()->Unit,
+    onPlans:()->Unit,onCalendar:()->Unit,onInstagram:()->Unit) {
     val context=LocalContext.current
     // Resize only while this chat is mounted; leave the previous screens' window mode intact.
     DisposableEffect(context) {
@@ -63,6 +69,24 @@ internal fun AssistantHome(palette:PremiumHomePalette,token:()->String,onPosts:(
     val owner=authenticatedAccountFromJwt(token())
     val vm:AssistantViewModel=viewModel(key="assistant-$owner",factory=AssistantViewModelFactory(context,token))
     val state by vm.state.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            val current = vm.state.value
+            if (event == Lifecycle.Event.ON_RESUME && current.snapshot?.preview != null && !current.busy) vm.reload()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(lifecycleOwner, vm, state.snapshot?.preview?.processing) {
+        if (state.snapshot?.preview?.processing != true) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (vm.state.value.snapshot?.preview?.processing == true) {
+                delay(5_000)
+                vm.refreshPreview()
+            }
+        }
+    }
     var cameraUri by rememberSaveable { mutableStateOf("") }
     var reviewing by rememberSaveable { mutableStateOf(false) }
     var reporting by rememberSaveable { mutableStateOf("") }
@@ -71,18 +95,20 @@ internal fun AssistantHome(palette:PremiumHomePalette,token:()->String,onPosts:(
     }
     val gallery=rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()){uris->vm.attachAll(uris.take(4-state.attachments.size))}
     val logo=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->uri?.let(vm::saveLogo)}
+    val selectLogo = { logo.launch(arrayOf("image/jpeg", "image/png", "image/webp")) }
     AssistantContent(state,palette,onPosts,onProfile,onPlans,onCalendar,
         onInput=vm::input,onSend={if(assistantScheduleRequested(state)){vm.input("");vm.reviewRequested()}else vm.send()},onPlan={vm.send("Quero ajuda para preparar o mês do meu Instagram.")},
         onGallery={gallery.launch(arrayOf("image/jpeg","image/png","image/webp"))},
         onCamera={val uri=CameraImageStore(context).createImageUri();cameraUri=uri.toString();camera.launch(uri)},
         onRemove=vm::remove,onReview={state.snapshot?.draft?.let { draft ->
             if(state.snapshot?.hasLogo==true)vm.confirm(draft,draft.items){reviewing=false}else reviewing=true
-        }},onReport={reporting=it},onContinue=vm::continueConversation,onEditItem=vm::editItem,loadPhoto=vm::photoBytes)
+        }},onReport={reporting=it},onContinue=vm::continueConversation,onEditItem=vm::editItem,loadPhoto=vm::photoBytes,
+        onPreviewCreate=vm::createFreePreview,onPreviewDownload=vm::downloadFreePreview,onInstagram=onInstagram,
+        loadPreview=vm::freePreviewBytes,onPreviewLogo=selectLogo)
 
     if(reviewing&&state.snapshot?.draft!=null) {
-        if(!state.snapshot!!.hasLogo)AssistantLogoDialog(state.busy,state.error,{reviewing=false}){
-            logo.launch(arrayOf("image/jpeg","image/png","image/webp"))
-        } else LaunchedEffect(Unit){reviewing=false}
+        if(!state.snapshot!!.hasLogo)AssistantLogoDialog(state.busy,state.error,{reviewing=false},selectLogo)
+        else LaunchedEffect(Unit){reviewing=false}
     }
     if(reporting.isNotBlank())AlertDialog(onDismissRequest={reporting=""},title={Text("Sinalizar esta resposta?")},
         text={Text("Avise se esta resposta é inadequada ou contém informações perigosas. Ela será registrada para análise.")},
@@ -95,12 +121,24 @@ internal fun AssistantContent(state:AssistantUiState,palette:PremiumHomePalette,
     onPosts:()->Unit,onProfile:()->Unit,onPlans:()->Unit,onCalendar:()->Unit,
     onInput:(String)->Unit,onSend:()->Unit,onPlan:()->Unit,onGallery:()->Unit,onCamera:()->Unit,
     onRemove:(String)->Unit,onReview:()->Unit,onReport:(String)->Unit,onContinue:()->Unit,
-    onEditItem:(AssistantItem)->Unit={},loadPhoto:suspend(String)->ByteArray?={null}) {
+    onEditItem:(AssistantItem)->Unit={},loadPhoto:suspend(String)->ByteArray?={null},
+    onPreviewCreate:(AssistantDraft,String)->Unit={_,_->},onPreviewDownload:()->Unit={},onInstagram:()->Unit={},
+    loadPreview:suspend()->ByteArray?={null},onPreviewLogo:()->Unit={}) {
     val scroll=rememberScrollState()
     var draftTop by remember { mutableIntStateOf(0) }
-    LaunchedEffect(state.snapshot?.messages?.size,state.snapshot?.draft?.id,state.snapshot?.campaigns?.map{it.id to it.status},state.attachments.size,state.busy,state.error){
-        if(!state.snapshot?.messages.isNullOrEmpty() || state.attachments.isNotEmpty() || state.busy || state.error!=null){
-            withFrameNanos { };scroll.animateScrollTo(if(state.snapshot?.draft!=null&&!state.busy)draftTop.coerceIn(0,scroll.maxValue)else scroll.maxValue)
+    val preview = state.snapshot?.preview
+    val previewOnly = assistantFreePreviewOnly(state.snapshot)
+    val showDownloadDetails = preview != null && assistantHasPreviewDownload(preview, state.previewSaved)
+    var scrolledToGalleryConfirmation by remember { mutableStateOf(false) }
+    LaunchedEffect(state.snapshot?.messages?.size,state.snapshot?.draft?.id,state.snapshot?.campaigns?.map{it.id to it.status},
+        state.attachments.size,state.busy,state.error,preview?.status,preview?.downloaded,state.previewSaved){
+        if(!state.snapshot?.messages.isNullOrEmpty() || state.attachments.isNotEmpty() || state.busy || state.error!=null || showDownloadDetails){
+            withFrameNanos { }
+            val paidDraft = state.snapshot?.draft != null && !state.busy && !previewOnly
+            val revealGalleryConfirmation = showDownloadDetails && state.previewSaved && !scrolledToGalleryConfirmation
+            val showInvite = showDownloadDetails && state.snapshot?.connected == false
+            scroll.animateScrollTo(if(paidDraft && !showInvite && !revealGalleryConfirmation) draftTop.coerceIn(0,scroll.maxValue) else scroll.maxValue)
+            if (revealGalleryConfirmation) scrolledToGalleryConfirmation = true
         }
     }
     Column(Modifier.fillMaxSize()
@@ -127,7 +165,7 @@ internal fun AssistantContent(state:AssistantUiState,palette:PremiumHomePalette,
                 }
             }
         }
-        snapshot?.draft?.let { draft ->
+        snapshot?.draft?.takeUnless { previewOnly }?.let { draft ->
             Column(Modifier.fillMaxWidth().onGloballyPositioned{draftTop=it.positionInParent().y.toInt()},verticalArrangement=Arrangement.spacedBy(8.dp)) {
             AssistantInlineItems(draft,palette,state.busy||state.retryPending,onEditItem,loadPhoto,
                 storyOnly=snapshot.storyImages>0 && snapshot.images-snapshot.storyImages<=0 && snapshot.videos<=0)
@@ -140,6 +178,12 @@ internal fun AssistantContent(state:AssistantUiState,palette:PremiumHomePalette,
         }
         snapshot?.campaigns?.lastOrNull()?.takeIf { c -> c.afterMessageId.isBlank()||snapshot.messages.none{it.id==c.afterMessageId} }
             ?.let { AssistantOrderBoundary(it,palette) }
+        if (snapshot != null && preview != null) {
+            AssistantFreePreviewCard(
+                preview, snapshot.draft, snapshot.connected, state, palette,
+                onPreviewCreate, onPreviewDownload, onInstagram, onPreviewLogo, loadPhoto, loadPreview
+            )
+        }
         state.error?.let { Text(it,color=MaterialTheme.colorScheme.error,fontSize=13.sp) }
         if(state.error?.contains("Ative a publicação") == true)TextButton(onClick=onCalendar){Text("Abrir Calendário",color=palette.primaryBorder)}
         if(state.retryPending&&!state.busy)TextButton(onClick=onContinue){Text("Continuar com uma nova mensagem",color=palette.primaryBorder,fontSize=12.sp)}
@@ -174,7 +218,8 @@ internal fun AssistantContent(state:AssistantUiState,palette:PremiumHomePalette,
 internal fun assistantDisplayText(message:AssistantMessage,snapshot:AssistantSnapshot):String? {
     if(message.role!="assistant")return message.text
     val active=snapshot.draft!=null&&message.id==snapshot.messages.lastOrNull{it.role=="assistant"}?.id
-    if(active)return message.text.replace(Regex("Toque em Continuar[^\\n]*",RegexOption.IGNORE_CASE),"Confira as opções abaixo de cada foto.")
+    if(active)return message.text.replace(Regex("Toque em Continuar[^\\n]*",RegexOption.IGNORE_CASE),
+        if(assistantFreePreviewOnly(snapshot))"Toque em Criar arte grátis."else"Confira as opções abaixo de cada foto.")
     // A historical proposal must not tell the customer to press a button that no longer exists.
     return message.text.replace(Regex("\\s*Toque em Continuar[^\\n]*",RegexOption.IGNORE_CASE),"").trim().takeIf{it.isNotBlank()}
 }

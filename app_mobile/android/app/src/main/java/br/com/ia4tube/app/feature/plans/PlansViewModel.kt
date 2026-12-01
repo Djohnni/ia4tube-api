@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import br.com.ia4tube.app.data.models.ApiResult
 import br.com.ia4tube.app.data.models.BillingPixResult
+import br.com.ia4tube.app.data.models.DEFAULT_STORY_PACKAGE_QUANTITY
 import br.com.ia4tube.app.data.repository.AuthRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,7 +19,8 @@ data class PlansUiState(
     val errorMessage: String = "",
     val pix: BillingPixResult? = null,
     val storiesRemaining: Int? = null,
-    val storyBalanceLoading: Boolean = true
+    val storyBalanceLoading: Boolean = true,
+    val storyPackageQuantity: Int = DEFAULT_STORY_PACKAGE_QUANTITY
 )
 
 class PlansViewModel(
@@ -27,11 +29,16 @@ class PlansViewModel(
     private val _uiState = MutableStateFlow(PlansUiState())
     val uiState: StateFlow<PlansUiState> = _uiState.asStateFlow()
     private var balanceJob: Job? = null
+    private var storyAccountToken = ""
 
     /** Observation only. Opening or resuming Combo never starts a purchase. */
     fun refreshStoryBalance() {
         balanceJob?.cancel()
         val expectedToken = repository.getSavedToken()
+        if (storyAccountToken != expectedToken) {
+            storyAccountToken = expectedToken
+            _uiState.update { it.copy(storiesRemaining = null, storyPackageQuantity = DEFAULT_STORY_PACKAGE_QUANTITY) }
+        }
         if (expectedToken.isBlank()) {
             _uiState.update { it.copy(storiesRemaining = null, storyBalanceLoading = false) }
             return
@@ -40,8 +47,13 @@ class PlansViewModel(
         balanceJob = viewModelScope.launch {
             val result = repository.me()
             if (repository.getSavedToken() != expectedToken) return@launch
+            val account = when (result) {
+                is ApiResult.Success -> result.value
+                is ApiResult.Failure -> null
+            }
             _uiState.update { it.copy(storyBalanceLoading = false,
-                storiesRemaining = (result as? ApiResult.Success<br.com.ia4tube.app.data.models.MeResponse>)?.value?.storiesAvulsosRestantes?.coerceAtLeast(0)) }
+                storiesRemaining = account?.storiesAvulsosRestantes?.coerceAtLeast(0),
+                storyPackageQuantity = account?.storyPackageQuantity ?: DEFAULT_STORY_PACKAGE_QUANTITY) }
         }
     }
 

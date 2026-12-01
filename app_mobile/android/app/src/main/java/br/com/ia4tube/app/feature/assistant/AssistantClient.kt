@@ -1,7 +1,9 @@
 package br.com.ia4tube.app.feature.assistant
 
 import br.com.ia4tube.app.BuildConfig
+import br.com.ia4tube.app.data.models.DownloadedImage
 import br.com.ia4tube.app.data.models.UploadFile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -22,8 +24,17 @@ internal data class AssistantDraft(val id: String, val version: Int, val items: 
 internal data class AssistantCampaign(val id: String, val status: String, val sent: Int, val total: Int, val afterMessageId: String = "")
 internal data class AssistantSnapshot(val messages: List<AssistantMessage>, val draft: AssistantDraft?,
     val campaigns: List<AssistantCampaign>, val images: Int, val videos: Int, val connected: Boolean,
-    val hasLogo: Boolean, val used: Int, val limit: Int, val budgetReached: Boolean, val businessType: String = "", val storyImages: Int = 0)
+    val hasLogo: Boolean, val used: Int, val limit: Int, val budgetReached: Boolean, val businessType: String = "",
+    val storyImages: Int = 0, val preview: AssistantPreview? = null)
 internal class AssistantException(val code: String) : Exception(code)
+
+internal data class AssistantPreview(val status: String, val downloaded: Boolean, val message: String) {
+    val processing: Boolean get() = status == "queued" || status == "generating"
+}
+
+private fun JSONObject.assistantPreview(): AssistantPreview? = optJSONObject("preview")?.let {
+    AssistantPreview(it.optString("status"), it.optBoolean("downloaded"), it.optString("message"))
+}
 
 internal fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
 internal fun parseAssistantSnapshot(j: JSONObject): AssistantSnapshot {
@@ -36,7 +47,7 @@ internal fun parseAssistantSnapshot(j: JSONObject): AssistantSnapshot {
         val photos=m.optJSONArray("photoIds") ?: JSONArray()
         AssistantMessage(m.getString("id"),m.getString("role"),m.getString("text"),(0 until photos.length()).map { photos.getString(it) })
     }.orEmpty(),draft,j.optJSONArray("campaigns")?.objects()?.map { AssistantCampaign(it.getString("id"),it.getString("status"),it.getInt("sent"),it.getInt("total"),it.optString("afterMessageId")) }.orEmpty(),
-        j.optInt("images"),j.optInt("videos"),j.optBoolean("connected"),j.optBoolean("hasLogo"),j.optInt("messagesUsed"),j.optInt("messageLimit",20),j.optBoolean("budgetReached"),j.optString("businessType"),j.optInt("storyImages",0).coerceAtLeast(0))
+        j.optInt("images"),j.optInt("videos"),j.optBoolean("connected"),j.optBoolean("hasLogo"),j.optInt("messagesUsed"),j.optInt("messageLimit",20),j.optBoolean("budgetReached"),j.optString("businessType"),j.optInt("storyImages",0).coerceAtLeast(0),j.assistantPreview())
 }
 
 internal class AssistantClient {
@@ -56,16 +67,51 @@ internal class AssistantClient {
             val j=runCatching { JSONObject(raw) }.getOrElse { throw AssistantException("assistant_unavailable") }
             if(!response.isSuccessful||!j.optBoolean("ok"))throw AssistantException(j.optString("code","assistant_unavailable"))
             j
-        } }catch(e:AssistantException){throw e}catch(_:Exception){throw AssistantException("assistant_connection_unconfirmed")}
+        } }catch(e:AssistantException){throw e}catch(e:CancellationException){throw e}catch(_:Exception){throw AssistantException("assistant_connection_unconfirmed")}
     }
-    suspend fun state(token:String)=parseAssistantSnapshot(execute(request(token,"/")))
+    suspend fun state(token: String): AssistantSnapshot {
+        val stateRequest = request(token, "/").newBuilder()
+            .header("X-IA4tube-Android-Version", BuildConfig.VERSION_CODE.toString())
+            .build()
+        return parseAssistantSnapshot(execute(stateRequest))
+    }
     suspend fun upload(token:String,id:String,file:File) {
         val body=MultipartBody.Builder().setType(MultipartBody.FORM).addFormDataPart("id",id)
             .addFormDataPart("image","foto.jpg",file.readBytes().toRequestBody("image/jpeg".toMediaType())).build()
         val result=execute(request(token,"/photos",body));if(result.optString("photoId")!=id)throw AssistantException("assistant_photo_invalid")
     }
-    suspend fun message(token:String,id:String,text:String,photos:List<String>)=parseAssistantSnapshot(execute(request(token,"/messages",
-        json(JSONObject().put("requestId",id).put("message",text).put("photoIds",JSONArray(photos))))))
+    suspend fun message(token:String,id:String,text:String,photos:List<String>,previewEnabled:Boolean): AssistantSnapshot {
+        val payload = JSONObject().put("requestId", id).put("message", text).put("photoIds", JSONArray(photos))
+        if (previewEnabled) payload.put("previewEnabled", true)
+        return parseAssistantSnapshot(execute(request(token, "/messages", json(payload))))
+    }
+    suspend fun createPreview(token: String, draft: AssistantDraft, photoId: String): AssistantPreview =
+        previewRequest(token, "/preview", json(JSONObject()
+            .put("draftId", draft.id)
+            .put("revision", draft.version)
+            .put("photoId", photoId)))
+
+    suspend fun previewStatus(token: String): AssistantPreview = previewRequest(token, "/preview")
+
+    suspend fun previewDownloaded(token: String): AssistantPreview =
+        previewRequest(token, "/preview/downloaded", json(JSONObject()))
+
+    private suspend fun previewRequest(token: String, suffix: String, body: RequestBody? = null): AssistantPreview =
+        execute(request(token, suffix, body)).assistantPreview() ?: throw AssistantException("assistant_unavailable")
+
+    suspend fun previewImage(token: String): DownloadedImage = withContext(Dispatchers.IO) {
+        http.newCall(request(token, "/preview/image")).execute().use { response ->
+            val body = response.body ?: throw AssistantException("assistant_preview_image_unavailable")
+            if (!response.isSuccessful || body.contentType()?.toString()?.substringBefore(';') != "image/png") {
+                throw AssistantException("assistant_preview_image_unavailable")
+            }
+            val source = body.source()
+            if (source.request(10L * 1024 * 1024 + 1)) throw AssistantException("assistant_preview_image_unavailable")
+            val bytes = source.readByteArray()
+            if (bytes.isEmpty()) throw AssistantException("assistant_preview_image_unavailable")
+            DownloadedImage(bytes, "image/png")
+        }
+    }
     suspend fun report(token:String,id:String){execute(request(token,"/report",json(JSONObject().put("messageId",id))))}
     suspend fun saveLogo(token:String,file:UploadFile) {
         if(token.isBlank())throw AssistantException("assistant_session_required")

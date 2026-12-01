@@ -72,7 +72,7 @@ fun PlansScreen(viewModel: PlansViewModel, onBack: () -> Unit,
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    state.pix?.let { PixPaymentDialog(pix = it, onDismiss = viewModel::clearPix) }
+    state.pix?.let { PixPaymentDialog(pix = it, storyPackageQuantity = state.storyPackageQuantity, onDismiss = viewModel::clearPix) }
     ComboPlansContent(state, palette, onBack, viewModel::assinarPlano, viewModel::comprarStories, viewModel::refreshStoryBalance)
 }
 
@@ -113,18 +113,19 @@ internal fun ComboPlansContent(state: PlansUiState, palette: PremiumHomePalette,
 @Composable
 private fun StoryPackageCard(state: PlansUiState, palette: PremiumHomePalette, onBuy: () -> Unit, onRefreshBalance: () -> Unit) {
     val loadingAction = state.loadingAction
-    var confirming by remember { mutableStateOf(false) }
+    val storyPackageQuantity = state.storyPackageQuantity
+    var confirming by remember(storyPackageQuantity) { mutableStateOf(false) }
     if (confirming) AlertDialog(onDismissRequest = { confirming = false },
-        title = { Text("5 Stories por R$ 19,90") },
-        text = { Text("5 imagens para publicar nos Stories. Compra única, sem mensalidade.") },
+        title = { Text("$storyPackageQuantity Stories por R$ 19,90") },
+        text = { Text("$storyPackageQuantity imagens para publicar nos Stories. Compra única, sem mensalidade.") },
         confirmButton = { TextButton(modifier = Modifier.testTag("story_package_confirm"), onClick = { confirming = false; onBuy() }) { Text("Gerar Pix") } },
         dismissButton = { TextButton(onClick = { confirming = false }) { Text("Voltar") } })
     val shape = RoundedCornerShape(22.dp)
     Column(Modifier.fillMaxWidth().background(palette.cameraBackground, shape)
         .border(1.dp, palette.primaryBorder.copy(alpha = 0.5f), shape).padding(18.dp).testTag("story_package"),
         verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        Text("5 Stories", color = palette.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Text("5 imagens + postagem automática nos Stories", color = palette.textSecondary, fontSize = 14.sp)
+        Text("$storyPackageQuantity Stories", color = palette.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("$storyPackageQuantity imagens + postagem automática nos Stories", color = palette.textSecondary, fontSize = 14.sp)
         Text(when {
             state.storyBalanceLoading -> "Consultando seu saldo…"
             state.storiesRemaining != null -> "Seu saldo: ${state.storiesRemaining} ${if (state.storiesRemaining == 1) "Story" else "Stories"}"
@@ -203,6 +204,7 @@ private fun ComboChooseButton(offer: ComboOffer, loadingAction: String, palette:
 @Composable
 private fun PixPaymentDialog(
     pix: BillingPixResult,
+    storyPackageQuantity: Int,
     onDismiss: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -210,7 +212,8 @@ private fun PixPaymentDialog(
         decodeQrCodeBase64(pix.qrCodeBase64)
     }
     val title = when {
-        pix.tipo == "stories_pack_pix" -> "Pix do pacote 5 Stories"
+        pix.tipo == "stories_pack_pix" && pix.quantidade > 0 -> "Pix do pacote ${pix.quantidade} Stories"
+        pix.tipo == "stories_pack_pix" -> "Pix do pacote de Stories"
         pix.planName.isNotBlank() -> "Pix do combo ${pix.planName}"
         pix.tipo == "arte_avulsa_pix" || pix.purchaseId.isNotBlank() -> "Pix da arte avulsa"
         else -> "Pix para adicionar saldo"
@@ -235,6 +238,9 @@ private fun PixPaymentDialog(
                         contentDescription = "QR Code Pix",
                         modifier = Modifier.size(220.dp)
                     )
+                }
+                if (pix.tipo == "stories_pack_pix" && pix.quantidade in 1 until storyPackageQuantity) {
+                    Text("Este Pix já estava em aberto e dá direito a ${pix.quantidade} Stories.")
                 }
                 Text(
                     text = "Depois do pagamento, sua compra sera liberada automaticamente quando o Mercado Pago confirmar.",

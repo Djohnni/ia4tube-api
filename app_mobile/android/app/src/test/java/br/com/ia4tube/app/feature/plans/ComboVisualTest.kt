@@ -56,7 +56,7 @@ class ComboVisualTest {
         }
     }
     @Test fun storyPackageRequiresExplicitConfirmationAndNeverStartsOnPageOpen() {
-        Harness().use { h ->
+        Harness(state=PlansUiState(storyPackageQuantity=10)).use { h ->
             assertTrue(h.events.isEmpty())
             assertTrue(h.label(h.tag("story_package")).contains("R$ 19,90"))
             assertTrue(h.label(h.tag("story_package")).contains("sem mensalidade"))
@@ -65,12 +65,17 @@ class ComboVisualTest {
             h.click("story_package_confirm"); assertEquals(listOf("stories"),h.events)
         }
     }
-    @Test fun actualStoryBalanceIsSeparateFromTheFiveImageOfferAndNeverStartsAPayment() {
+    @Test fun actualStoryBalanceIsSeparateFromTheAccountOfferAndNeverStartsAPayment() {
         for (remaining in listOf(4,0,1)) Harness(state=PlansUiState(storiesRemaining=remaining,storyBalanceLoading=false)).use { h ->
             assertEquals("Seu saldo: $remaining ${if(remaining==1)"Story"else"Stories"}",h.label(h.tag("story_package_balance")))
             assertTrue(h.label(h.tag("story_package")).contains("5 Stories"))
             assertTrue(h.events.isEmpty())
             h.assertTextFits()
+        }
+        Harness(state=PlansUiState(storiesRemaining=2,storyBalanceLoading=false,storyPackageQuantity=10)).use { h ->
+            assertEquals("Seu saldo: 2 Stories",h.label(h.tag("story_package_balance")))
+            assertTrue(h.label(h.tag("story_package")).contains("10 Stories"))
+            assertTrue(h.events.isEmpty())
         }
     }
     @Test fun anUnavailableBalanceIsNeverShownAsZeroCredits() {

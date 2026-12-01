@@ -72,4 +72,24 @@ class AssistantContractTest {
         try { parseAssistantSnapshot(JSONObject("""{"ok":false,"code":"assistant_attempt_preserved"}"""));fail("Must refuse an unconfirmed response") }
         catch(e:AssistantException){assertEquals("assistant_unavailable",e.code)}
     }
+    @Test fun freePreviewDraftUsesTheDownloadFlowWithoutReplacingPaidScheduling() {
+        val preview = AssistantPreview("available", downloaded = false, message = "")
+        val snapshot = AssistantSnapshot(emptyList(), draft(), emptyList(), 0, 0, false, false, 0, 20, false, preview = preview)
+        val state = AssistantUiState(snapshot = snapshot, loading = false, input = "Pode criar")
+        assertTrue(assistantFreePreviewOnly(snapshot))
+        assertFalse(assistantScheduleRequested(state))
+        val paid = snapshot.copy(images = 5, connected = true)
+        assertFalse(assistantFreePreviewOnly(paid))
+        assertTrue(assistantScheduleRequested(state.copy(snapshot = paid)))
+    }
+    @Test fun theBenefitRequiresAReadyPreviewAndEitherLocalSaveOrRecordedDownload() {
+        val state = parseAssistantSnapshot(JSONObject("""{"ok":true,"preview":{"status":"ready","downloaded":true}}"""))
+        val ready = requireNotNull(state.preview)
+        assertTrue(assistantHasPreviewDownload(ready, saved = false))
+        assertFalse(assistantHasPreviewDownload(ready.copy(downloaded = false), saved = false))
+        assertTrue(assistantHasPreviewDownload(ready.copy(downloaded = false), saved = true))
+        val queued = ready.copy(status = "queued")
+        assertTrue(queued.processing)
+        assertFalse(assistantHasPreviewDownload(queued, saved = true))
+    }
 }

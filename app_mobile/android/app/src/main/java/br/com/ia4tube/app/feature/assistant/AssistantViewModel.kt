@@ -10,9 +10,12 @@ import android.util.AtomicFile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import br.com.ia4tube.app.core.download.ImageDownloadStore
 import br.com.ia4tube.app.data.repository.authenticatedAccountFromJwt
 import br.com.ia4tube.app.core.upload.AndroidFileReader
 import br.com.ia4tube.app.data.models.ApiResult
+import br.com.ia4tube.app.data.models.DownloadedImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,7 +34,8 @@ import java.util.UUID
 
 internal data class AssistantAttachment(val id:String,val file:File)
 internal data class AssistantUiState(val snapshot:AssistantSnapshot?=null,val busy:Boolean=false,val loading:Boolean=true,
-    val input:String="",val attachments:List<AssistantAttachment> = emptyList(),val error:String?=null,val retryPending:Boolean=false)
+    val input:String="",val attachments:List<AssistantAttachment> = emptyList(),val error:String?=null,val retryPending:Boolean=false,
+    val previewSaved:Boolean=false,val previewSaving:Boolean=false)
 
 internal class AssistantViewModel(private val context:Context,private val currentToken:()->String):ViewModel() {
     private val owner=authenticatedAccountFromJwt(currentToken())
@@ -40,6 +44,9 @@ internal class AssistantViewModel(private val context:Context,private val curren
     private val mutable=MutableStateFlow(AssistantUiState())
     private val previews=linkedMapOf<String,ByteArray>()
     private val previewLock=Mutex()
+    private val freePreviewLock = Mutex()
+    private var freePreviewImage: DownloadedImage? = null
+    private val previewSavedMarker = File(directory, "free-preview-saved.json")
     val state=mutable.asStateFlow()
     private fun token():String { val t=currentToken();if(owner.isBlank()||authenticatedAccountFromJwt(t)!=owner)throw AssistantException("assistant_session_required");return t }
     private fun saveJson(file:File,value:String){
@@ -54,6 +61,7 @@ internal class AssistantViewModel(private val context:Context,private val curren
     }
     private fun restore() {
         runCatching {
+            if (previewSavedMarker.isFile) mutable.update { it.copy(previewSaved = true) }
             val f=File(directory,"attachments.json");if(f.isFile){val a=JSONArray(f.readText());mutable.update { s -> s.copy(attachments=(0 until a.length()).mapNotNull { i ->
                 val id=a.getString(i);if(!id.matches(Regex("[a-f0-9-]{36}")))null else File(directory,"$id.jpg").takeIf{it.isFile}?.let{AssistantAttachment(id,it)} }) }}
             val pending=File(directory,"pending.json");if(pending.isFile){
@@ -64,10 +72,110 @@ internal class AssistantViewModel(private val context:Context,private val curren
     }
     fun input(value:String) { if(!mutable.value.retryPending)mutable.update { it.copy(input=value.take(2000)) } }
     suspend fun refresh() {
-        try { val t=token();val result=client.state(t);token();mutable.update { it.copy(snapshot=restoreEdits(result),loading=false,error=null) } }
+        try {
+            val t = token()
+            val result = client.state(t)
+            token()
+            mutable.update { it.copy(snapshot=restoreEdits(result),loading=false,error=null) }
+            if (mutable.value.previewSaved && result.preview?.status == "ready" && !result.preview.downloaded) {
+                acknowledgePreviewDownload(t)
+            }
+        }
+        catch(e:CancellationException){throw e}
         catch(e:Exception){mutable.update{it.copy(loading=false,error=errorText(e))}}
     }
     fun reload(){viewModelScope.launch{refresh()}}
+    fun createFreePreview(draft: AssistantDraft, photoId: String) {
+        val before = mutable.value
+        if (before.busy || before.retryPending || before.snapshot?.preview?.status != "available") return
+        if (!before.snapshot.hasLogo) return
+        mutable.update { it.copy(busy = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val t = token()
+                val preview = client.createPreview(t, draft, photoId)
+                token()
+                updatePreview(preview)
+                refresh()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                refreshPreview()
+                if (error is AssistantException && error.code == "assistant_logo_required") {
+                    mutable.update { it.copy(snapshot = it.snapshot?.copy(hasLogo = false)) }
+                } else if (mutable.value.snapshot?.preview?.status == "available") {
+                    mutable.update { it.copy(error = errorText(error)) }
+                }
+            } finally {
+                mutable.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    suspend fun refreshPreview() {
+        try {
+            val preview = client.previewStatus(token())
+            token()
+            updatePreview(preview)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Keep the last confirmed state so a temporary disconnect never shows another create action.
+        }
+    }
+
+    private fun updatePreview(preview: AssistantPreview) {
+        mutable.update { state -> state.copy(snapshot = state.snapshot?.copy(preview = preview)) }
+    }
+
+    suspend fun freePreviewBytes(): ByteArray = loadFreePreview().bytes
+
+    private suspend fun loadFreePreview(): DownloadedImage = freePreviewLock.withLock {
+        val t = token()
+        freePreviewImage ?: client.previewImage(t).also { image ->
+            token()
+            freePreviewImage = image
+        }
+    }
+
+    fun downloadFreePreview() {
+        val before = mutable.value
+        if (before.previewSaving || before.snapshot?.preview?.status != "ready") return
+        mutable.update { it.copy(previewSaving = true, error = null) }
+        viewModelScope.launch {
+            val savedToken = try {
+                val t = token()
+                val image = loadFreePreview()
+                val saved = ImageDownloadStore(context).savePedidoImage("arte_gratis_${System.currentTimeMillis()}", image)
+                token()
+                if (saved !is ApiResult.Success) throw AssistantException("assistant_preview_save_failed")
+                mutable.update { it.copy(previewSaved = true) }
+                withContext(Dispatchers.IO) { runCatching { saveJson(previewSavedMarker, "true") } }
+                t
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                mutable.update { it.copy(error = "Não consegui salvar a arte na galeria. Tente baixar de novo.") }
+                null
+            } finally {
+                mutable.update { it.copy(previewSaving = false) }
+            }
+            if (savedToken != null) acknowledgePreviewDownload(savedToken)
+        }
+    }
+
+    private suspend fun acknowledgePreviewDownload(t: String) {
+        try {
+            val preview = client.previewDownloaded(t)
+            token()
+            updatePreview(preview)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // The PNG is already in the gallery. A later refresh retries server acknowledgement.
+        }
+    }
+
     private fun restoreEdits(snapshot:AssistantSnapshot):AssistantSnapshot {
         val draft=snapshot.draft?:return snapshot
         val file=File(directory,"draft-edits.json")
@@ -137,10 +245,12 @@ internal class AssistantViewModel(private val context:Context,private val curren
                 val t=token();directory.mkdirs();val pending=File(directory,"pending.json")
                 val attempt=if(pending.isFile)JSONObject(pending.readText()) else JSONObject().put("id",UUID.randomUUID().toString())
                     .put("message",message).put("photoIds",JSONArray(before.attachments.map{it.id}))
+                    .put("previewEnabled", before.snapshot?.preview != null)
                 saveJson(pending,attempt.toString())
                 mutable.update { it.copy(retryPending=true) }
                 for(p in before.attachments){client.upload(t,p.id,p.file);token()}
-                val ids=attempt.getJSONArray("photoIds");val result=client.message(t,attempt.getString("id"),attempt.getString("message"),(0 until ids.length()).map{ids.getString(it)})
+                val ids=attempt.getJSONArray("photoIds");val result=client.message(t,attempt.getString("id"),attempt.getString("message"),
+                    (0 until ids.length()).map{ids.getString(it)},attempt.optBoolean("previewEnabled"))
                 token();pending.delete();mutable.update { it.copy(snapshot=restoreEdits(result),input="",attachments=emptyList(),retryPending=false) };persistAttachments()
             }catch(e:Exception){mutable.update { it.copy(error=errorText(e)) }}finally{mutable.update { it.copy(busy=false) }}
         }
@@ -216,6 +326,8 @@ internal fun errorText(error:Exception):String=when((error as? AssistantExceptio
     "assistant_schedule_invalid","assistant_draft_changed"->"Confira os dias e horários antes de confirmar."
     "assistant_photo_invalid"->"Não consegui preparar essa foto. Escolha uma imagem JPG, PNG ou WebP."
     "assistant_photo_limit"->"Envie até quatro fotos por mensagem."
+    "assistant_preview_draft_changed"->"A foto mudou. Confira a imagem e toque em Criar arte grátis de novo."
+    "assistant_preview_unavailable"->"Não consegui confirmar a sua arte grátis. Atualize a conversa e tente novamente."
     "assistant_busy","assistant_rate_limit"->"Aguarde um instante antes de enviar outra mensagem."
     else->"A conexão não confirmou esta ação. Seus dados foram preservados; tente confirmar novamente."
 }

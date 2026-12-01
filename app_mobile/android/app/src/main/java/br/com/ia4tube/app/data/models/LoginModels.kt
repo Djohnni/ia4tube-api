@@ -1,5 +1,7 @@
 package br.com.ia4tube.app.data.models
 
+internal const val DEFAULT_STORY_PACKAGE_QUANTITY = 5
+
 data class LoginResponse(
     val token: String,
     val nomeTime: String,
@@ -40,7 +42,8 @@ data class MeResponse(
     val carrosseisCiclo: String? = null,
     val quotaVersion: Int = 0,
     val storiesAvulsosRestantes: Int = 0,
-    val videosMensaisRestantes: Int = 0
+    val videosMensaisRestantes: Int = 0,
+    val storyPackageQuantity: Int = DEFAULT_STORY_PACKAGE_QUANTITY
 )
 
 data class FreeArtStatus(

@@ -35,6 +35,7 @@ import br.com.ia4tube.app.feature.assistant.AssistantAttachment
 import br.com.ia4tube.app.feature.assistant.AssistantCampaign
 import br.com.ia4tube.app.feature.assistant.AssistantDraft
 import br.com.ia4tube.app.feature.assistant.AssistantItem
+import br.com.ia4tube.app.feature.assistant.AssistantPreview
 import br.com.ia4tube.app.feature.assistant.GuestAssistantHome
 import br.com.ia4tube.app.feature.assistant.GUEST_ASSISTANT_REPLY
 import org.junit.Assert.*
@@ -136,6 +137,50 @@ class HomeVisualContentTest {
             assertTrue(home.nodes().none{home.label(it)=="Que dia e hora você quer que seja publicado?"})
             home.capture("assistant107-inline-photos.png")
             home.assertAction("assistant_confirm_items","review")
+            assertNull(home.findTag("assistant_free_preview_download"))
+        }
+    }
+    @Test fun freeArtRequiresLogoAndConfirmsDownloadWithBonus() {
+        val first = AssistantItem("first", "photo-a", "image", "Oferta", "", "", "", "", "both")
+        val offer = AssistantPreview("available", downloaded = false, message = "")
+        val snapshot = AssistantSnapshot(emptyList(), AssistantDraft("draft", 1, listOf(first)),
+            emptyList(), 0, 0, false, false, 0, 20, false, preview = offer)
+        val state = AssistantUiState(snapshot = snapshot, loading = false)
+        HomeHarness(assistant = true, chatState = state).use { home ->
+            assertNull(home.findTag("assistant_confirm_items"))
+            assertNull(home.findTag("assistant_free_preview_download"))
+            assertNull(home.findTag("assistant_free_preview_create"))
+            assertEquals("Adicione a logo da sua empresa", home.label(home.tag("assistant_free_preview_logo_required")))
+            home.assertAction("assistant_free_preview_add_logo", "preview-logo")
+            home.updateAssistant(state.copy(snapshot = snapshot.copy(hasLogo = true)))
+            assertNull(home.findTag("assistant_free_preview_add_logo"))
+            assertNull(home.findTag("assistant_free_preview_logo_required"))
+            home.assertAction("assistant_free_preview_create", "preview-create:photo-a")
+
+            val ready = snapshot.copy(draft = null, preview = offer.copy(status = "ready"))
+            home.updateAssistant(state.copy(snapshot = ready))
+            assertNull(home.findTag("assistant_free_preview_saved"))
+            assertNull(home.findTag("assistant_free_preview_bonus"))
+            assertNull(home.findTag("assistant_free_preview_instagram"))
+            home.assertAction("assistant_free_preview_download", "preview-download")
+            assertNull(home.findTag("assistant_free_preview_instagram"))
+
+            home.updateAssistant(state.copy(snapshot = ready, previewSaved = true))
+            assertEquals("Arte salva na galeria", home.label(home.tag("assistant_free_preview_saved")))
+            assertEquals("Conecte seu Instagram e ganhe mais 5 artes grátis.", home.label(home.tag("assistant_free_preview_bonus")))
+            val connect = home.tag("assistant_free_preview_instagram")
+            assertEquals("Conectar Instagram", home.label(connect))
+            assertEquals(home.tag("assistant_free_preview_download").boundsInRoot.width, connect.boundsInRoot.width, 1f)
+            home.capture("assistant119-connect-instagram.png")
+            home.assertAction("assistant_free_preview_instagram", "instagram")
+            home.updateAssistant(state.copy(snapshot = ready.copy(connected = true), previewSaved = true))
+            assertEquals("Arte salva na galeria", home.label(home.tag("assistant_free_preview_saved")))
+            assertTrue(home.label(home.tag("assistant_free_preview_bonus")).contains("até 5 artes grátis"))
+            assertNull(home.findTag("assistant_free_preview_instagram"))
+
+            home.updateAssistant(state.copy(snapshot = ready.copy(preview = ready.preview?.copy(downloaded = true))))
+            assertNull(home.findTag("assistant_free_preview_saved"))
+            assertTrue(home.label(home.tag("assistant_free_preview_bonus")).contains("5 artes grátis"))
         }
     }
     @Test fun receivedRequestHasItsOwnVisibleBoundaryBeforeTheNextConversation() {
@@ -145,6 +190,7 @@ class HomeVisualContentTest {
         HomeHarness(assistant=true,heightDp=784,chatState=AssistantUiState(snapshot=snapshot,loading=false)).use { home ->
             val boundary=home.tag("assistant_order_received")
             assertTrue(home.label(boundary).contains("Pedido recebido"))
+            assertNull(home.findTag("assistant_free_preview_download"))
             assertTrue(home.nodes().none{home.label(it).contains("Toque em Continuar")})
             val next=home.tag("assistant_bubble_user")
             assertTrue("The acknowledgement closes the previous request before the next customer's message",
@@ -548,7 +594,10 @@ class HomeVisualContentTest {
                                     onInput={events+="input"},onSend={events+="send"},onPlan={events+="plan"},onGallery={events+="gallery"},onCamera={events+="camera"},
                                     onRemove={events+="remove"},onReview={events+="review"},onReport={events+="report"},onContinue={events+="continue"},
                                     onEditItem={changed->events+="edit:${changed.id}";val before=assistantState.value!!;val snapshot=before.snapshot!!
-                                        assistantState.value=before.copy(snapshot=snapshot.copy(draft=snapshot.draft!!.copy(items=snapshot.draft.items.map{if(it.id==changed.id)changed else it})))})
+                                        assistantState.value=before.copy(snapshot=snapshot.copy(draft=snapshot.draft!!.copy(items=snapshot.draft.items.map{if(it.id==changed.id)changed else it})))},
+                                    onPreviewCreate={_, photoId -> events+="preview-create:$photoId"},
+                                    onPreviewDownload={events+="preview-download"},onInstagram={events+="instagram"},
+                                    onPreviewLogo={events+="preview-logo"})
                             }) else null)
                         }
                         }
@@ -559,6 +608,7 @@ class HomeVisualContentTest {
         }
 
         fun update(value: HomeUiState) { state.value = value; settle() }
+        fun updateAssistant(value: AssistantUiState) { assistantState.value = value; settle() }
         fun chatItem(id:String)=assistantState.value?.snapshot?.draft?.items?.find{it.id==id}
         fun writeGuest(text: String) {
             assertTrue(tag("guest_assistant_message").config[SemanticsActions.SetText].action!!

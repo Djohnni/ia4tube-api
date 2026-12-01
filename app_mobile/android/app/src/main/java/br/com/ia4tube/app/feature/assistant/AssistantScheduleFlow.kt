@@ -14,6 +14,7 @@ import br.com.ia4tube.app.feature.edit.editPostingTimeCategory
 internal fun assistantScheduleRequested(state:AssistantUiState):Boolean =
     !state.busy && !state.retryPending && state.attachments.isEmpty() &&
         state.snapshot?.draft?.items?.isNotEmpty()==true &&
+        !assistantFreePreviewOnly(state.snapshot) &&
         Regex("^(sim|confirmo|confirmar|pode fazer|pode criar|pode continuar|continuar|ok)[.!\\s]*$",RegexOption.IGNORE_CASE)
             .matches(state.input.trim())
 
