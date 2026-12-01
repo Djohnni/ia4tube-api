@@ -4218,7 +4218,14 @@ app.use(createEditCalendarRouter({ authenticate: auth, botAuthenticate: botRunne
   readyImageCleanup: file => cleanupUploadedFiles({ image: file ? [file] : [] }) }));
 
 // Authenticated company assistant. It creates ordinary Edit requests; it never publishes to Meta.
-const companyAssistant = require("./src/company-assistant/service").createAssistantService({
+const { createAssistantService, MODELS: assistantEditModels } = require("./src/company-assistant/service");
+const renderStoryOrders = process.env.RENDER === "true" && process.env.IA4TUBE_RENDER_STORY_PILOT !== "false"
+  ? require("./src/company-assistant/render-story-orders").createRenderStoryOrders({
+    root: path.join(DATA_DIR, "private", "assistant_render_story"),
+    apiKey: process.env.OPENAI_API_KEY, ordersDir: PEDIDOS_DIR, calendar: editCalendarService,
+    readClient: owner => readClientes()[owner], modelId: assistantEditModels.image
+  }) : null;
+const companyAssistant = createAssistantService({
   root: ASSISTANT_DIR,
   welcomeArtRoot: promoRollout.startWelcomeArt ? path.join(DATA_DIR, "private", "company_welcome_art") : null,
   welcomeArtFor: promoRollout.welcomeArtFor,
@@ -4229,6 +4236,7 @@ const companyAssistant = require("./src/company-assistant/service").createAssist
   readClient: owner => readClientes()[owner],
   profile: require("./src/company-profile/service").createCompanyProfileService({ baseDir: path.join(DATA_DIR, "company_profiles") }),
   calendar: editCalendarService,
+  renderStoryOrders,
   observeConnection: claims => productionSocialIntegration.observeEditConnection(claims),
   apiKey: process.env.OPENAI_API_KEY
 });

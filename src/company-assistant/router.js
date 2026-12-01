@@ -9,7 +9,9 @@ function createAssistantRouter({ authenticate, service }) {
   } };
   router.get("/", call(req => service.state(req.user, { androidVersion: req.get("X-IA4tube-Android-Version") })));
   router.post("/messages", call(req => service.message(req.user, req.body)));
-  router.post("/confirm", call(req => service.confirm(req.user, req.body)));
+  router.post("/confirm", call(req => service.confirm(req.user, req.body, {
+    androidVersion: req.get("X-IA4tube-Android-Version")
+  })));
   router.post("/report", call(req => service.report(req.user, req.body)));
   router.get("/preview", call(req => service.preview(req.user)));
   router.post("/preview", call(req => service.startPreview(req.user, req.body)));

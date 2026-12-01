@@ -15,6 +15,7 @@ const { ensureCreativeContext, appendContextMessages, contextMessages, closeCrea
 const { createReferralStore } = require("./referral");
 const { createWelcomeArt } = require("./welcome-art");
 const { buildWelcomeArtPrompt } = require("./welcome-art-prompt");
+const { QUEUED: RENDER_STORY_QUEUED } = require("./render-story-orders");
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const RECEIVER = "https://marcagrande-pedidos-wshgj6ugza-uc.a.run.app/orders";
 const MODELS = { image: "73f8a30b-6cb5-4f82-9e11-6e325941f590", video: "d0591ca4-1c6a-470a-9f78-57ba4d266b8c" };
@@ -88,8 +89,10 @@ function conciseReply(value, itemCount = 0) {
 function createAssistantService({ root, readClient, profile, calendar, observeConnection, apiKey, fetchImpl = globalThis.fetch,
   clock = Date.now, enabled = true, submitFetch = globalThis.fetch, dispatchSpacingMs = 4500, listReferralPartners = () => [],
   welcomeArtRoot = null, welcomeArtFetch = globalThis.fetch, welcomeArtFor = () => false, enrollWelcomeArtFor = () => {},
-  storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE }) {
-  const busy = new Set(), rates = new Map(); let stopped = false, timer = null, running = false;
+  storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null }) {
+  const busy = new Set(), rates = new Map();
+  let stopped = false, timer = null, running = false, renderStoryRunning = false;
+  const publicStatus = value => value === RENDER_STORY_QUEUED ? "queued" : value;
   const referrals = createReferralStore(root, listReferralPartners);
   const welcomeArt = welcomeArtRoot && createWelcomeArt({
     root: welcomeArtRoot, apiKey, fetchImpl: welcomeArtFetch, canRun: owner => welcomeArtFor(owner) && readClient(owner)?.ativo === true
@@ -138,7 +141,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     campaigns: s.campaigns.map(c => {
       const next = s.messages.findIndex(m => m.role === "user" && s.attempts[m.id]?.at > c.createdAt);
       const legacyAnchor = next === 0 ? "" : s.messages[next > 0 ? next - 1 : s.messages.length - 1]?.id || "";
-      return { id: c.id, status: c.status, sent: c.items.filter(i => i.state === "sent").length, total: c.items.length,
+      return { id: c.id, status: publicStatus(c.status), sent: c.items.filter(i => i.state === "sent").length, total: c.items.length,
         afterMessageId: c.afterMessageId || legacyAnchor, error: c.error || null };
     }).filter(c => c.status !== "sent" || messages.some(m => m.id === c.afterMessageId)),
     capabilities: CAPABILITIES, ...(f.preview ? { preview: f.preview } : {}),
@@ -339,7 +342,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         downloadablePreview: onlyPreview, previewStatus: f.preview?.status || null, hasLogo: f.hasLogo, profile: f.profile,
         capabilities: CAPABILITIES, requestMode: helpOnly ? "app_help" : "creation_or_conversation",
         conversationTopic: s.assistanceTopic || null, currentCatalog: currentCatalog(), plan: f.plan, trialImages: f.trialImages,
-        recentOrders: s.campaigns.slice(-3).map(c => ({ status: c.status, received: c.items.filter(i => i.state === "sent").length, total: c.items.length })),
+        recentOrders: s.campaigns.slice(-3).map(c => ({ status: publicStatus(c.status), received: c.items.filter(i => i.state === "sent").length, total: c.items.length })),
         preferredPhotoIds, photoComposition,
         photos: s.photos.filter(p => allowedPhotoIds.has(p.id))
           .map(p => ({ photoId: p.id, description: creativeContext.photoDescriptions[p.id] || "", name: p.name })),
@@ -389,14 +392,14 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       } catch (e) { const latest = load(owner); if (latest.attempts[input.requestId]?.state === "requested") { latest.attempts[input.requestId].state = "uncertain"; save(owner, latest); } if (e.code?.startsWith("assistant_")) throw e; fail("attempt_preserved", 503); }
     } finally { busy.delete(owner); }
   }
-  async function confirm(claims, input) {
+  async function confirm(claims, input, { androidVersion } = {}) {
     const owner = account(claims); fields(input, ["draftId", "version", "items", "confirmed"]);
     if (input.confirmed !== true || !UUID.test(input.draftId) || !Number.isSafeInteger(input.version)) fail("confirmation_required", 400);
     if (busy.has(owner)) fail("busy"); busy.add(owner);
     try {
       const s = load(owner), previous = s.campaigns.find(c => c.draftId === input.draftId);
       const confirmationHash = hash(JSON.stringify(input));
-      if (previous) { if (previous.confirmationHash !== confirmationHash) fail("request_conflict"); return { ok: true, campaignId: previous.id, status: previous.status }; }
+      if (previous) { if (previous.confirmationHash !== confirmationHash) fail("request_conflict"); return { ok: true, campaignId: previous.id, status: publicStatus(previous.status) }; }
       const d = s.draft; if (!d || d.id !== input.draftId || d.version !== input.version || !Array.isArray(input.items) || input.items.length !== d.items.length) fail("draft_changed");
       const f = await facts(claims); if (!f.hasLogo) fail("logo_required", 422);
       if (!f.connected) fail("instagram_required", 422);
@@ -410,6 +413,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         return { ...item, kind, imageText, date: v.date, time: v.time, destination: v.destination, state: "pending" };
       });
       assertBalances(items, f);
+      const status = renderStoryOrders?.selects(owner, androidVersion, items) ? RENDER_STORY_QUEUED : "queued";
       const id = crypto.randomUUID(), logo = profile.logo(owner);
       // A confirmed assistant order must rejoin the existing authorized calendar path.
       // Never produce a paid manual-only order when that consent has not been enabled.
@@ -423,7 +427,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       const claimCopy = Object.fromEntries(["whatsapp", "sub", "company_id", "token_version", "iss", "aud", "jti"].map(k => [k, claims[k]]));
       s.campaigns.push({ id, draftId: d.id, draftVersion: d.version, confirmationHash, items, claims: claimCopy,
         ...(d.clientRequest !== undefined ? { clientRequest: d.clientRequest } : {}),
-        afterMessageId: s.messages.at(-1)?.id || "", status: "queued", createdAt: clock() }); s.draft = null;
+        afterMessageId: s.messages.at(-1)?.id || "", status, createdAt: clock() }); s.draft = null;
       closeCreativeContext(s, id); save(owner, s);
       queueMicrotask(() => processPending().catch(() => {})); return { ok: true, campaignId: id, status: "queued" };
     } finally { busy.delete(owner); }
@@ -451,6 +455,17 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         fail("caption_preserved");
       row.caption = caption(text(result.caption, 2200)); row.captionSource = "ia4tube";
       save(owner, s);
+    }
+    if (live.status === RENDER_STORY_QUEUED) {
+      if (!renderStoryOrders) fail("render_story_preserved", 503);
+      const receipt = await renderStoryOrders.submit({
+        owner, row, clientRequest: live.clientRequest,
+        photos: sourceIds(row).map(id => fs.readFileSync(path.join(folder(owner), id + ".png"))),
+        logo: fs.readFileSync(path.join(folder(owner), campaign.id + "-logo.png"))
+      });
+      const next = load(owner), target = next.campaigns.find(c => c.id === campaign.id).items.find(i => i.id === row.id);
+      target.state = "sent"; target.receipt = receipt; save(owner, next);
+      return;
     }
     const notes = creativeNotes(live.clientRequest, row.visualInstructions);
     const data = { schemaVersion: 2, campaignId: "sextou-classico-v1", company: "", whatsapp: null,
@@ -482,6 +497,18 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     const next = load(owner), target = next.campaigns.find(c => c.id === campaign.id).items.find(i => i.id === row.id);
     target.state = "sent"; target.receipt = { orderId: result.orderId, planningId: a.planningId, pedidoId: a.pedidoId }; save(owner, next);
   }
+  async function processCampaign(owner, campaign) {
+    busy.add(owner);
+    try {
+      account(campaign.claims);
+      for (const item of campaign.items) if (item.state !== "sent") await submit(owner, campaign, item);
+      const s = load(owner); s.campaigns.find(c => c.id === campaign.id).status = "sent"; save(owner, s);
+    } catch (e) {
+      const s = load(owner), c = s.campaigns.find(c => c.id === campaign.id);
+      c.status = "needs_attention"; c.error = e.code?.startsWith("assistant_") ? e.code : "assistant_submission_preserved";
+      save(owner, s);
+    } finally { busy.delete(owner); }
+  }
   async function processPending() {
     if (running || stopped || !fs.existsSync(root)) return; running = true;
     try {
@@ -490,16 +517,17 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         const file = path.join(root, dir.name, "state.json"); if (!fs.existsSync(file)) continue;
         let raw; try { raw = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
         for (const campaign of raw.campaigns || []) {
-          if (campaign.status !== "queued") continue;
+          const cloud = campaign.status === RENDER_STORY_QUEUED;
+          if (campaign.status !== "queued" && !cloud) continue;
           const owner = campaign.claims?.whatsapp;
           if (typeof owner !== "string" || path.basename(folder(owner)) !== dir.name || busy.has(owner)) continue;
-          busy.add(owner);
-          try {
-            account(campaign.claims);
-            for (const item of campaign.items) if (item.state !== "sent") await submit(owner, campaign, item);
-            const s = load(owner); s.campaigns.find(c => c.id === campaign.id).status = "sent"; save(owner, s);
-          } catch (e) { const s = load(owner), c = s.campaigns.find(c => c.id === campaign.id); c.status = "needs_attention"; c.error = e.code?.startsWith("assistant_") ? e.code : "assistant_submission_preserved"; save(owner, s); }
-          finally { busy.delete(owner); }
+          if (cloud) {
+            // Ordinary orders continue through their existing desktop dispatcher
+            // while the separate internal image generation waits for the API.
+            if (!renderStoryOrders || renderStoryRunning) continue;
+            renderStoryRunning = true;
+            processCampaign(owner, campaign).catch(() => {}).finally(() => { renderStoryRunning = false; });
+          } else await processCampaign(owner, campaign);
         }
       }
     } finally { running = false; }
