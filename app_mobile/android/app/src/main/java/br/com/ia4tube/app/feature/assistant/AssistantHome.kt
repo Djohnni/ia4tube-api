@@ -53,7 +53,7 @@ import kotlinx.coroutines.delay
 
 @Composable
 internal fun AssistantHome(palette:PremiumHomePalette,token:()->String,onPosts:()->Unit,onProfile:()->Unit,
-    onPlans:()->Unit,onCalendar:()->Unit,onInstagram:()->Unit) {
+    onPlans:()->Unit,onCalendar:()->Unit,onInstagram:()->Unit,onDownloads:()->Unit) {
     val context=LocalContext.current
     // Resize only while this chat is mounted; leave the previous screens' window mode intact.
     DisposableEffect(context) {
@@ -104,7 +104,7 @@ internal fun AssistantHome(palette:PremiumHomePalette,token:()->String,onPosts:(
             if(state.snapshot?.hasLogo==true)vm.confirm(draft,draft.items){reviewing=false}else reviewing=true
         }},onReport={reporting=it},onContinue=vm::continueConversation,onEditItem=vm::editItem,loadPhoto=vm::photoBytes,
         onPreviewCreate=vm::createFreePreview,onPreviewDownload=vm::downloadFreePreview,onInstagram=onInstagram,
-        loadPreview=vm::freePreviewBytes,onPreviewLogo=selectLogo)
+        loadPreview=vm::freePreviewBytes,onPreviewLogo=selectLogo,onDownloads=onDownloads)
 
     if(reviewing&&state.snapshot?.draft!=null) {
         if(!state.snapshot!!.hasLogo)AssistantLogoDialog(state.busy,state.error,{reviewing=false},selectLogo)
@@ -123,7 +123,7 @@ internal fun AssistantContent(state:AssistantUiState,palette:PremiumHomePalette,
     onRemove:(String)->Unit,onReview:()->Unit,onReport:(String)->Unit,onContinue:()->Unit,
     onEditItem:(AssistantItem)->Unit={},loadPhoto:suspend(String)->ByteArray?={null},
     onPreviewCreate:(AssistantDraft,String)->Unit={_,_->},onPreviewDownload:()->Unit={},onInstagram:()->Unit={},
-    loadPreview:suspend()->ByteArray?={null},onPreviewLogo:()->Unit={}) {
+    loadPreview:suspend()->ByteArray?={null},onPreviewLogo:()->Unit={},onDownloads:()->Unit={}) {
     val scroll=rememberScrollState()
     var draftTop by remember { mutableIntStateOf(0) }
     val preview = state.snapshot?.preview
@@ -187,6 +187,9 @@ internal fun AssistantContent(state:AssistantUiState,palette:PremiumHomePalette,
         state.error?.let { Text(it,color=MaterialTheme.colorScheme.error,fontSize=13.sp) }
         if(state.error?.contains("Ative a publicação") == true)TextButton(onClick=onCalendar){Text("Abrir Calendário",color=palette.primaryBorder)}
         if(state.retryPending&&!state.busy)TextButton(onClick=onContinue){Text("Continuar com uma nova mensagem",color=palette.primaryBorder,fontSize=12.sp)}
+        TextButton(onClick=onDownloads,modifier=Modifier.align(Alignment.End).testTag("assistant_download_images")) {
+            Text("Baixar minhas imagens",color=palette.primaryBorder,fontSize=13.sp)
+        }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=6.dp).heightIn(min=48.dp).testTag("assistant_composer"),verticalAlignment=Alignment.CenterVertically){
             Row(Modifier.weight(1f).heightIn(min=48.dp).clip(RoundedCornerShape(24.dp))

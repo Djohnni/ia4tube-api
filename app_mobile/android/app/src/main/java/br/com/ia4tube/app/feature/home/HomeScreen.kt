@@ -184,7 +184,8 @@ fun HomeScreen(
             !br.com.ia4tube.app.BuildConfig.ASSISTANT_HOME_ENABLED -> null
             isLoggedIn && assistantTokenProvider().isNotBlank() -> {
                 { br.com.ia4tube.app.feature.assistant.AssistantHome(homePalette, assistantTokenProvider,
-                    onEditVideoClick, onEditCompanyProfile, onOpenPlans, onOpenPlannedArts, onOpenInstagram) }
+                    onEditVideoClick, onEditCompanyProfile, onOpenPlans, onOpenPlannedArts, onOpenInstagram,
+                    onDownloads = { onOpenOrders(OrderListFilter.All) }) }
             }
             else -> {
                 { br.com.ia4tube.app.feature.assistant.GuestAssistantHome(homePalette,

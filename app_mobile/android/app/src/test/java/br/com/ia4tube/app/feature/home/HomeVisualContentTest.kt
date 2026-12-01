@@ -203,6 +203,24 @@ class HomeVisualContentTest {
             assertFalse(home.label(boundary).contains("Pedido recebido"))
         }
     }
+    @Test fun imageDownloadsStayAvailableWithoutInstagramBalanceOrACompletedCampaign() {
+        val snapshot = AssistantSnapshot(emptyList(), null, emptyList(), 0, 0, false, false, 0, 20, false)
+        val state = AssistantUiState(snapshot = snapshot, loading = false)
+        HomeHarness(assistant = true, chatState = state).use { home ->
+            for (connected in listOf(false, true)) {
+                home.updateAssistant(state.copy(snapshot = snapshot.copy(connected = connected)))
+                home.assertAction("assistant_download_images", "orders:All")
+                home.capture("assistant120-downloads-$connected.png")
+                home.assertAction("assistant_gallery", "gallery")
+                home.assertAction("assistant_camera", "camera")
+                home.assertAction("home_instagram", "instagram")
+                home.assertAction("home_calendar", "calendar")
+            }
+        }
+        HomeHarness(assistant = true, guest = true, showLogout = false).use { home ->
+            assertNull(home.findTag("assistant_download_images"))
+        }
+    }
     @Test fun readyReplyFitsAtMostThreeLinesOnTheSamsungWidth() {
         val reply="Preparei sua publicação. Toque em Continuar para escolher dia e hora."
         val draft=AssistantDraft("active",1,listOf(AssistantItem("item","photo","image","Oferta","Legenda","","2099-01-17","18:00","both")))
@@ -597,7 +615,7 @@ class HomeVisualContentTest {
                                         assistantState.value=before.copy(snapshot=snapshot.copy(draft=snapshot.draft!!.copy(items=snapshot.draft.items.map{if(it.id==changed.id)changed else it})))},
                                     onPreviewCreate={_, photoId -> events+="preview-create:$photoId"},
                                     onPreviewDownload={events+="preview-download"},onInstagram={events+="instagram"},
-                                    onPreviewLogo={events+="preview-logo"})
+                                    onPreviewLogo={events+="preview-logo"},onDownloads={events+="orders:All"})
                             }) else null)
                         }
                         }
