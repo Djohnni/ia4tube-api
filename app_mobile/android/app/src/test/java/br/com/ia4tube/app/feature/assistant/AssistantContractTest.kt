@@ -1,6 +1,10 @@
 package br.com.ia4tube.app.feature.assistant
 
 import android.app.Application
+import br.com.ia4tube.app.BuildConfig
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -91,5 +95,19 @@ class AssistantContractTest {
         val queued = ready.copy(status = "queued")
         assertTrue(queued.processing)
         assertFalse(assistantHasPreviewDownload(queued, saved = true))
+    }
+    @Test fun confirmSendsTheExactAndroidVersionInOnePostOnly() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"campaignId":"campaign"}"""))
+            val client = AssistantClient(server.url("/").toString())
+            assertEquals("campaign", client.confirm("token", draft(), draft().items))
+            val request = requireNotNull(server.takeRequest())
+            assertEquals("POST", request.method)
+            assertEquals("/empresa/assistente/confirm", request.path)
+            assertEquals(BuildConfig.VERSION_CODE.toString(), request.getHeader("X-IA4tube-Android-Version"))
+            assertEquals(1, request.headers.values("X-IA4tube-Android-Version").size)
+            assertEquals(1, server.requestCount)
+        }
     }
 }

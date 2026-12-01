@@ -50,12 +50,14 @@ internal fun parseAssistantSnapshot(j: JSONObject): AssistantSnapshot {
         j.optInt("images"),j.optInt("videos"),j.optBoolean("connected"),j.optBoolean("hasLogo"),j.optInt("messagesUsed"),j.optInt("messageLimit",20),j.optBoolean("budgetReached"),j.optString("businessType"),j.optInt("storyImages",0).coerceAtLeast(0),j.assistantPreview())
 }
 
-internal class AssistantClient {
-    private val http=OkHttpClient.Builder().connectTimeout(30,TimeUnit.SECONDS).readTimeout(110,TimeUnit.SECONDS)
+internal class AssistantClient(
+    private val apiBase: String = BuildConfig.API_BASE,
+    private val http: OkHttpClient = OkHttpClient.Builder().connectTimeout(30,TimeUnit.SECONDS).readTimeout(110,TimeUnit.SECONDS)
         .writeTimeout(90,TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+) {
     private fun request(token:String, suffix:String, body:RequestBody?=null): Request {
         if(token.isBlank())throw AssistantException("assistant_session_required")
-        return Request.Builder().url(BuildConfig.API_BASE.trimEnd('/')+"/empresa/assistente"+suffix)
+        return Request.Builder().url(apiBase.trimEnd('/')+"/empresa/assistente"+suffix)
             .header("Authorization","Bearer $token").header("Cache-Control","no-store")
             .apply { if(body!=null)post(body) }.build()
     }
@@ -125,7 +127,9 @@ internal class AssistantClient {
     }
     suspend fun confirm(token:String,draft:AssistantDraft,items:List<AssistantItem>):String {
         val rows=JSONArray();items.forEach { rows.put(JSONObject().put("id",it.id).put("date",it.date).put("time",it.time).put("destination",it.destination).put("kind",it.kind).put("imageText",it.imageText)) }
-        return execute(request(token,"/confirm",json(JSONObject().put("draftId",draft.id).put("version",draft.version).put("confirmed",true).put("items",rows)))).getString("campaignId")
+        val confirmRequest=request(token,"/confirm",json(JSONObject().put("draftId",draft.id).put("version",draft.version).put("confirmed",true).put("items",rows)))
+            .newBuilder().header("X-IA4tube-Android-Version",BuildConfig.VERSION_CODE.toString()).build()
+        return execute(confirmRequest).getString("campaignId")
     }
     suspend fun photo(token:String,id:String)=withContext(Dispatchers.IO) {
         http.newCall(request(token,"/photos/$id")).execute().use { r ->
