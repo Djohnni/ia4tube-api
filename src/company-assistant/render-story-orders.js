@@ -9,7 +9,7 @@ const { admissionOrderId, canonicalJson, hash, UUID } = require("../company-edit
 const { buildWelcomeArtPrompt } = require("./welcome-art-prompt");
 const { createRenderStoryImage } = require("./render-story-image");
 
-const INTERNAL_VERSION = "121";
+const INTERNAL_VERSIONS = new Set(["121", "122"]);
 const TEST_ACCOUNT = "6c011b41a3266eee2344ac3e509e4eb7bbcda70f6106e14f3c178f2ef5956410";
 const QUEUED = "render_story_queued";
 
@@ -34,7 +34,7 @@ function createRenderStoryOrders({ root, apiKey, ordersDir, calendar, readClient
   }
 
   function selects(owner, androidVersion, items) {
-    return Boolean(apiKey && testAccount(owner) && androidVersion === INTERNAL_VERSION &&
+    return Boolean(apiKey && testAccount(owner) && INTERNAL_VERSIONS.has(androidVersion) &&
       items.length && items.every(storyImage) && paidCapacity(owner) >= items.length);
   }
 

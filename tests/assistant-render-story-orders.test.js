@@ -61,11 +61,14 @@ test("internal Android Story is delivered once through ordinary admission, with 
   });
   const oneStory = { kind: "image", destination: "story" };
   assert(renderStoryOrders.selects(owner, "121", [oneStory]));
+  assert(renderStoryOrders.selects(owner, "122", [oneStory]));
   assert(!renderStoryOrders.selects(owner, "120", [oneStory]));
+  assert(!renderStoryOrders.selects(owner, "123", [oneStory]));
+  assert(!renderStoryOrders.selects(owner, "0122", [oneStory]));
   assert(!renderStoryOrders.selects(owner, undefined, [oneStory]));
-  assert(!renderStoryOrders.selects(other, "121", [oneStory]));
-  assert(!renderStoryOrders.selects(owner, "121", [{ ...oneStory, kind: "video" }]));
-  assert(!renderStoryOrders.selects(owner, "121", [oneStory, { ...oneStory, destination: "both" }]));
+  assert(!renderStoryOrders.selects(other, "122", [oneStory]));
+  assert(!renderStoryOrders.selects(owner, "122", [{ ...oneStory, kind: "video" }]));
+  assert(!renderStoryOrders.selects(owner, "122", [oneStory, { ...oneStory, destination: "both" }]));
 
   const auth = { whatsapp: owner, sub: owner, company_id: owner, token_version: 2 };
   const photoId = randomUUID();
@@ -92,7 +95,7 @@ test("internal Android Story is delivered once through ordinary admission, with 
   const draft = (await assistant.message(auth, { requestId: randomUUID(), message: "Crie uma arte para meu espresso", photoIds: [photoId] })).draft;
   const confirmation = { draftId: draft.id, version: draft.version, confirmed: true, items: draft.items.map(({ id, date, time, destination }) =>
     ({ id, date, time, destination, kind: "image" })) };
-  const accepted = await assistant.confirm(auth, confirmation, { androidVersion: "121" });
+  const accepted = await assistant.confirm(auth, confirmation, { androidVersion: "122" });
   assert.equal(accepted.status, "queued");
   let campaign;
   for (let repeat = 0; repeat < 80; repeat++) {
