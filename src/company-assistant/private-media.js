@@ -7,7 +7,7 @@ const billing = require("../billing/billing.service");
 const { atomicWriteJson } = require("../notifications/fcm-token-store");
 const { inspectReadyVideo, MAX_VIDEO_BYTES } = require("../company-monthly-planning/ready-video");
 const { buildWelcomeArtPrompt } = require("./welcome-art-prompt");
-const { createRenderStoryImage } = require("./render-story-image");
+const { createRenderStoryImage, PROMO_STORY_SIZE } = require("./render-story-image");
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -76,7 +76,9 @@ function writeRecord(file, value, conflict) {
 function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, clock = Date.now,
   videoEnabled = false, fetchImpl = globalThis.fetch, hasPromoReservation = () => false }) {
   const directory = path.resolve(root);
-  const image = createRenderStoryImage({ root: path.join(directory, "provider"), apiKey, fetchImpl, privateStory: true });
+  const imageOptions = { root: path.join(directory, "provider"), apiKey, fetchImpl, privateStory: true };
+  const image = createRenderStoryImage(imageOptions);
+  const promoImage = createRenderStoryImage({ ...imageOptions, nativePromoStory: true });
   const canProduce = kind => kind === "image" ? Boolean(apiKey?.trim()) : kind === "video" && videoEnabled === true;
   const jobs = kind => path.join(directory, kind === "image" ? "images" : "videos");
   const jobDir = (kind, requestId) => path.join(jobs(kind), requestId);
@@ -184,14 +186,17 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
 
   async function submit({ owner, row, clientRequest, photos, logo }) {
     const { requestId, kind } = row || {};
-    if (row?.destination !== "download" || reservation(owner, requestId, row?.promoDay)?.kind !== kind || !canProduce(kind))
+    const saved = row?.destination === "download" ? reservation(owner, requestId, row.promoDay) : null;
+    if (!saved || saved.kind !== kind || !canProduce(kind))
       fail("private_media_unavailable", 503);
     if (!Array.isArray(photos) || photos.length < 1 || photos.length > 4 ||
         [...photos, logo].some(value => !Buffer.isBuffer(value) || value.length < 10 ||
           value.length > MAX_IMAGE_BYTES || !value.subarray(0, PNG.length).equals(PNG)) ||
         [...photos, logo].reduce((total, value) => total + value.length, 0) > MAX_SOURCE_BYTES)
       fail("private_media_invalid", 400);
-    const prompt = buildWelcomeArtPrompt({ clientRequest, item: row, photoCount: photos.length }) +
+    const promotional = saved.source === "promo";
+    const prompt = buildWelcomeArtPrompt({ clientRequest, item: row, photoCount: photos.length,
+      outputSize: promotional ? PROMO_STORY_SIZE : undefined }) +
       " Use composição vertical para Story, mantendo o texto fora das margens de cima e de baixo.";
     const assets = photos.map((photo, index) => ({ name: `foto-${index + 1}.png`, sha256: hash(photo) }));
     const job = { owner, requestId, kind, ...(row.promoDay !== undefined ? { promoDay: row.promoDay } : {}),
@@ -214,7 +219,7 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
     writeRecord(jobRecord(kind, requestId, "job"), job);
     if (lookup(owner, requestId, row.promoDay).status === "ready") return { requestId, pedidoId, kind, status: "ready" };
     try {
-      const result = await image.produce({ requestId, photos, logo, prompt });
+      const result = await (promotional ? promoImage : image).produce({ requestId, photos, logo, prompt });
       return finalResult(kind, requestId, readFile(result, MAX_IMAGE_BYTES));
     } catch (error) {
       if (lookup(owner, requestId, row.promoDay).status !== "ready")

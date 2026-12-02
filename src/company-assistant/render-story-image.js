@@ -14,6 +14,9 @@ const MAX_RESPONSE = 4 * Math.ceil(MAX_FILE / 3) + 64 * 1024;
 const RECEIPT_HEADER_BYTES = 2 * (64 + 1);
 const SOURCE_WIDTH = 1024;
 const SOURCE_HEIGHT = 1536;
+const PROMO_STORY_SIZE = "1008x1792";
+const PROMO_STORY_WIDTH = 1008;
+const PROMO_STORY_HEIGHT = 1792;
 const MASTER_WIDTH = 1152;
 const MASTER_HEIGHT = 1440;
 const CONTENT_WIDTH = 960;
@@ -166,8 +169,11 @@ async function readResponse(response) {
   return bytes;
 }
 
-function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch, privateStory = false }) {
+function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch,
+  privateStory = false, nativePromoStory = false }) {
+  if (nativePromoStory && !privateStory) fail("input_invalid");
   const directory = path.resolve(root);
+  const settings = nativePromoStory ? Object.freeze({ ...SETTINGS, size: PROMO_STORY_SIZE }) : SETTINGS;
 
   async function produce({ requestId, photos, logo, prompt } = {}) {
     if (typeof requestId !== "string" || !REQUEST_ID.test(requestId) ||
@@ -189,7 +195,8 @@ function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch, pr
     } catch { fail("input_invalid"); }
 
     const intent = { revision: 1, id, inputDigests: inputs, normalizedDigests: normalized.map(hash),
-      promptDigest: hash(prompt), settings: SETTINGS, ...(privateStory ? { output: "story-1080-1920-v1" } : {}) };
+      promptDigest: hash(prompt), settings, ...(nativePromoStory ? { output: "promo-story-native-1008-1792-v1" } :
+        privateStory ? { output: "story-1080-1920-v1" } : {}) };
     const inputHash = hash(JSON.stringify(intent));
     const folder = path.join(directory, id);
     const journal = path.join(folder, "request.json");
@@ -213,7 +220,7 @@ function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch, pr
     if (claimed) {
       try {
         const body = new FormData();
-        for (const [key, value] of Object.entries(SETTINGS)) body.set(key, value);
+        for (const [key, value] of Object.entries(settings)) body.set(key, value);
         body.set("prompt", prompt);
         normalized.forEach((bytes, index) => body.append("image[]", new Blob([bytes], { type: "image/png" }),
           index === photos.length ? "logo-cliente.png" : photos.length === 1 ? "imagem-cliente.png" :
@@ -231,7 +238,14 @@ function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch, pr
       const raw = recorded.subarray(RECEIPT_HEADER_BYTES);
       const expectedHeader = Buffer.from(`${inputHash}\n${hash(raw)}\n`);
       if (!recorded.subarray(0, RECEIPT_HEADER_BYTES).equals(expectedHeader)) fail("output_invalid");
-      const master = await (privateStory ? createPrivateStory(raw) : createMaster(raw));
+      let master;
+      if (nativePromoStory) {
+        const decoder = await pngDecoder(raw, PROMO_STORY_WIDTH, PROMO_STORY_HEIGHT);
+        await decoder.stats(); // Decode all pixels before preserving the original PNG bytes.
+        master = raw;
+      } else {
+        master = privateStory ? await createPrivateStory(raw) : await createMaster(raw);
+      }
       saveImmutable(destination, master);
       return destination;
     } catch { fail("output_preserved"); }
@@ -240,4 +254,4 @@ function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch, pr
   return Object.freeze({ produce });
 }
 
-module.exports = { createRenderStoryImage };
+module.exports = { createRenderStoryImage, PROMO_STORY_SIZE };

@@ -89,6 +89,7 @@ test("private image is 9:16, access is owner scoped and replay contacts no provi
     assert.equal(body.get("model"), "gpt-image-2.5-sunburst");
     assert.equal(body.get("quality"), "low");
     assert.equal(body.get("size"), "1024x1536");
+    assert.match(body.get("prompt"), /Entregue um PNG opaco 1024x1536/);
     const photo = Buffer.from(await body.getAll("image[]")[0].arrayBuffer());
     const reference = await sharp(photo).metadata();
     assert.deepEqual([reference.width, reference.height], [320, 180]);
@@ -131,7 +132,7 @@ test("uncertain provider attempt signals attention without reissuing or debiting
 });
 
 test("promotional Story image reuses only its verified owner/day reservation without a paid debit", async t => {
-  const input = await args("image"), day = "2099-01-18", source = await png(1024, 1536);
+  const input = await args("image"), day = "2099-01-18", source = await png(1008, 1792);
   input.row.promoDay = day;
   let calls = 0, checks = 0;
   const f = fixture(t, {
@@ -139,8 +140,13 @@ test("promotional Story image reuses only its verified owner/day reservation wit
       checks++;
       return owner === OWNER && requestId === input.row.requestId && promoDay === day;
     },
-    fetchImpl: async () => {
+    fetchImpl: async (_url, { body }) => {
       calls++;
+      assert.equal(body.get("model"), "gpt-image-2.5-sunburst");
+      assert.equal(body.get("quality"), "low");
+      assert.equal(body.get("size"), "1008x1792");
+      assert.match(body.get("prompt"), /Entregue um PNG opaco 1008x1792/);
+      assert.doesNotMatch(body.get("prompt"), /1024x1536/);
       return new Response(JSON.stringify({ data: [{ b64_json: source.toString("base64") }] }));
     },
   });
@@ -151,7 +157,10 @@ test("promotional Story image reuses only its verified owner/day reservation wit
   assert.equal(calls, 1);
   assert.equal(f.writes, 0);
   assert.equal(f.media.balances(OWNER).images, 10);
-  assert.equal(f.media.lookup(OWNER, input.row.requestId, day).status, "ready");
+  const result = f.media.lookup(OWNER, input.row.requestId, day);
+  assert.equal(result.status, "ready");
+  assert.equal(result.version, digest(source));
+  assert.deepEqual(fs.readFileSync(result.file), source);
   assert.deepEqual(f.media.lookup(OWNER, input.row.requestId), { status: "missing" });
   assert.deepEqual(f.media.lookup(OWNER, input.row.requestId, "2099-01-19"), { status: "missing" });
   assert.deepEqual(f.media.lookup(OTHER, input.row.requestId, day), { status: "missing" });

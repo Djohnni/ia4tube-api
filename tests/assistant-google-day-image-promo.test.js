@@ -35,7 +35,7 @@ function png(width, height) {
 }
 
 async function fixture(t) {
-  const [photo, logo, generated] = await Promise.all([png(48, 32), png(20, 20), png(1024, 1536)]);
+  const [photo, logo, generated] = await Promise.all([png(48, 32), png(20, 20), png(1008, 1792)]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ia4tube-google-day-promo-flow-"));
   let time = Date.parse(BEFORE);
   const clock = () => time;
@@ -147,7 +147,7 @@ async function fixture(t) {
     }
     assert.fail("Synthetic campaign did not complete");
   }
-  return { json, request, prepare, waitForImages, tokens, promo, clients, originalClients, providerCalls,
+  return { json, request, prepare, waitForImages, tokens, promo, clients, originalClients, providerCalls, generated,
     calendarWrites, imageRequests, billingWrites, at: isoDate => { time = Date.parse(isoDate); } };
 }
 
@@ -182,7 +182,7 @@ test("offer opens only on the Brasília campaign day and requires a verified Goo
   assert.deepEqual(f.clients, f.originalClients);
 });
 
-test("five promotional Stories are generated once and privately downloadable without debits, scheduling or publication", async t => {
+test("five promotional Stories keep the original 1008x1792 PNG through chat download without debits or scheduling", async t => {
   const f = await fixture(t);
   f.at(OPEN);
   const first = await f.prepare(4);
@@ -207,18 +207,22 @@ test("five promotional Stories are generated once and privately downloadable wit
     assert.equal(url, "https://api.openai.com/v1/images/edits");
     assert.equal(body.get("model"), "gpt-image-2.5-sunburst");
     assert.equal(body.get("quality"), "low");
-    assert.equal(body.get("size"), "1024x1536");
+    assert.equal(body.get("size"), "1008x1792");
+    assert.match(body.get("prompt"), /1008x1792/);
+    assert.doesNotMatch(body.get("prompt"), /1024x1536/);
   }
   assert.equal(new Set(images.map(image => image.pedidoId)).size, 5);
   assert(images.every(image => image.privateDownload === true));
   for (const image of images) {
     const route = `/resultados/${image.pedidoId}/imagem`;
     const response = await f.request(route);
-    const metadata = await sharp(Buffer.from(await response.arrayBuffer())).metadata();
+    const downloaded = Buffer.from(await response.arrayBuffer());
+    const metadata = await sharp(downloaded).metadata();
     assert.equal(response.status, 200);
     assert.match(response.headers.get("content-disposition"), /^attachment/);
     assert.equal(response.headers.get("cache-control"), "private, no-store");
-    assert.deepEqual([metadata.width, metadata.height], [1080, 1920]);
+    assert.deepEqual([metadata.width, metadata.height], [1008, 1792]);
+    assert.ok(downloaded.equals(f.generated), "Chat must download the exact PNG returned by the provider");
     assert.equal((await f.request(route, { token: f.tokens.other })).status, 404);
   }
   const exceeded = await f.prepare(1, {}, 400);
