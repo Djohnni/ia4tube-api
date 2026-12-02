@@ -93,20 +93,23 @@ function createAssistantResults({ resolveImage, clock }) {
     return { identity, result };
   }
 
-  function list(owner, client, campaigns) {
+  function list(owner, client, campaigns, { includeProcessing = false } = {}) {
     const images = [];
-    let waiting = false;
+    const processing = [];
     const now = clock();
     for (const campaign of campaigns) {
       const recent = Number.isFinite(campaign.createdAt) && campaign.createdAt >= now - WAITING_AGE_MS;
-      for (const item of campaign.items) {
-        if (item.kind !== "image") continue;
+      const imageItems = campaign.items.filter(item => item.kind === "image");
+      let campaignWaiting = false;
+      for (const item of imageItems) {
         const { identity, result } = resolved(owner, client, item);
         if (result.status === "ready") images.push({ campaignId: campaign.id, pedidoId: identity.pedidoId, version: result.version });
-        else if (recent && campaign.status !== "needs_attention" && ["missing", "waiting"].includes(result.status)) waiting = true;
+        else if (recent && campaign.status !== "needs_attention" && ["missing", "waiting"].includes(result.status)) campaignWaiting = true;
       }
+      if (campaignWaiting) processing.push({ campaignId: campaign.id,
+        elapsedMs: Math.max(0, now - campaign.createdAt), imageCount: imageItems.length });
     }
-    return { ok: true, images, waiting };
+    return { ok: true, images, waiting: processing.length > 0, ...(includeProcessing ? { processing } : {}) };
   }
 
   async function thumbnail(owner, client, campaigns, pedidoId) {

@@ -55,15 +55,16 @@ test("authenticated internal chat lists only its visible finished downloadable i
     fs.writeFileSync(file, JSON.stringify(value));
   }
   function makeOrder({ orderStatus = "pronto", afterMessageId = "m44", kind = "image", legacy = false,
-    campaignStatus = "sent", payment = false, hidden = false, createdAt = clock() } = {}) {
+    campaignStatus = "sent", payment = false, hidden = false, createdAt = clock(), group = null } = {}) {
     const requestId = crypto.randomUUID();
     const ticket = requestId + "." + crypto.randomBytes(32).toString("base64url");
     const pedidoId = "edit_" + requestId.replaceAll("-", ""), planningId = "pm_" + pedidoId;
     const orderId = admissionOrderId(ticket);
     const item = { id: crypto.randomUUID(), requestId, ticket, kind, state: "sent",
       ...(legacy ? {} : { receipt: { orderId, planningId, pedidoId } }) };
-    const campaign = { id: crypto.randomUUID(), createdAt, afterMessageId, status: campaignStatus, items: [item] };
-    state.campaigns.push(campaign);
+    const campaign = group || { id: crypto.randomUUID(), createdAt, afterMessageId, status: campaignStatus, items: [] };
+    campaign.items.push(item);
+    if (!group) state.campaigns.push(campaign);
     const base = path.join(ordersDir, owner, "2026-12", pedidoId);
     fs.mkdirSync(base, { recursive: true });
     const mime = kind === "video" ? "video/mp4" : "image/png";
@@ -79,7 +80,12 @@ test("authenticated internal chat lists only its visible finished downloadable i
 
   const first = makeOrder(), legacy = makeOrder({ afterMessageId: "", legacy: true });
   const hiddenHistory = makeOrder({ afterMessageId: "m0" });
-  const pending = makeOrder({ orderStatus: "processando" });
+  const pending = makeOrder({ orderStatus: "processando", createdAt: clock() - 23456 });
+  const pendingInGroup = makeOrder({ orderStatus: "processando", group: pending.campaign });
+  const readyInGroup = makeOrder({ group: pending.campaign });
+  makeOrder({ orderStatus: "erro", group: pending.campaign });
+  makeOrder({ orderStatus: "processando", kind: "video", group: pending.campaign });
+  const otherPending = makeOrder({ orderStatus: "processando", createdAt: clock() + 1000 });
   const terminal = makeOrder({ orderStatus: "erro" });
   const expired = makeOrder({ orderStatus: "processando", createdAt: clock() - 25 * 3600000 });
   const attention = makeOrder({ orderStatus: "processando", campaignStatus: "needs_attention" });
@@ -90,7 +96,7 @@ test("authenticated internal chat lists only its visible finished downloadable i
   const stateBefore = fs.readFileSync(statePath(owner));
   const orderBefore = fs.readFileSync(orders.getOrderJsonPath(first.base));
   assert.equal((await get("/resultados", null)).status, 401);
-  for (const version of ["124", "126", "0125", ""]) {
+  for (const version of ["124", "127", "0125", "0126", ""]) {
     const unavailable = await get("/resultados", owner, version);
     assert.equal(unavailable.status, 404);
     assert.equal((await unavailable.json()).code, "assistant_results_unavailable");
@@ -99,11 +105,18 @@ test("authenticated internal chat lists only its visible finished downloadable i
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "private, no-store");
   const body = await response.json();
+  assert.deepEqual(Object.keys(body), ["ok", "images", "waiting"]);
   assert.equal(body.ok, true);
   assert.equal(body.waiting, true);
   assert.deepEqual(body.images.map(row => [row.campaignId, row.pedidoId]),
-    [first, legacy].map(row => [row.campaign.id, row.pedidoId]));
+    [first, legacy, readyInGroup].map(row => [row.campaign.id, row.pedidoId]));
   assert(body.images.every(row => /^\d+:\d+(?:\.\d+)?$/.test(row.version)));
+  const updatedResponse = await get("/resultados", owner, "126");
+  assert.equal(updatedResponse.status, 200);
+  assert.deepEqual(await updatedResponse.json(), { ...body, processing: [
+    { campaignId: pending.campaign.id, elapsedMs: 23456, imageCount: 4 },
+    { campaignId: otherPending.campaign.id, elapsedMs: 0, imageCount: 1 }
+  ] });
 
   const thumb = row => `/resultados/${row.pedidoId}/miniatura`;
   for (const row of [hiddenHistory, pending, terminal, expired, attention, billing, hidden, video])
@@ -113,6 +126,8 @@ test("authenticated internal chat lists only its visible finished downloadable i
   assert.deepEqual((await (await get("/resultados", other)).json()).images, []);
   assert.equal((await get(thumb(first), other)).status, 404);
   assert.equal((await get(thumb(first), owner, "124")).status, 404);
+  assert.equal((await get(thumb(first), owner, "127")).status, 404);
+  assert.equal((await get(thumb(first), owner, "126")).status, 200);
   const jpeg = await get(thumb(first));
   assert.equal(jpeg.status, 200);
   assert.equal(jpeg.headers.get("content-type"), "image/jpeg");
@@ -124,8 +139,9 @@ test("authenticated internal chat lists only its visible finished downloadable i
   assert.deepEqual(fs.readFileSync(orders.getOrderJsonPath(first.base)), orderBefore);
   assert.equal(observed, 0);
 
-  orders.writeStatus(pending.base, "erro");
+  for (const row of [pending, pendingInGroup, otherPending]) orders.writeStatus(row.base, "erro");
   assert.equal((await (await get("/resultados")).json()).waiting, false);
+  assert.deepEqual(await (await get("/resultados", owner, "126")).json(), { ...body, waiting: false, processing: [] });
   const oldSnapshot = await (await get("/", owner, "119")).json();
   assert.equal(oldSnapshot.campaigns.some(c => c.id === first.campaign.id), true);
   assert.equal(oldSnapshot.campaigns.some(c => c.id === hiddenHistory.campaign.id), false);

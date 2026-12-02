@@ -176,7 +176,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     return wire(s, f, referralFor(client, owner, beforeFirstConversation(s)));
   }
   function resultWindow(claims, androidVersion) {
-    if (androidVersion !== "125" || !results) fail("results_unavailable", 404);
+    if (!["125", "126"].includes(androidVersion) || !results) fail("results_unavailable", 404);
     const { owner, client } = session(claims), s = load(owner);
     const messages = visibleMessages(s, referralFor(client, owner));
     const ids = new Set(messages.map(message => message.id));
@@ -188,7 +188,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   }
   function resultImages(claims, androidVersion) {
     const { owner, client, campaigns } = resultWindow(claims, androidVersion);
-    return results.list(owner, client, campaigns);
+    return results.list(owner, client, campaigns, { includeProcessing: androidVersion === "126" });
   }
   function resultThumbnail(claims, androidVersion, pedidoId) {
     const { owner, client, campaigns } = resultWindow(claims, androidVersion);
