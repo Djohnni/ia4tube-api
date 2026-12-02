@@ -16,6 +16,7 @@ const { createReferralStore } = require("./referral");
 const { createWelcomeArt } = require("./welcome-art");
 const { buildWelcomeArtPrompt } = require("./welcome-art-prompt");
 const { QUEUED: RENDER_STORY_QUEUED } = require("./render-story-orders");
+const { createAssistantResults } = require("./results");
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const RECEIVER = "https://marcagrande-pedidos-wshgj6ugza-uc.a.run.app/orders";
 const MODELS = { image: "73f8a30b-6cb5-4f82-9e11-6e325941f590", video: "d0591ca4-1c6a-470a-9f78-57ba4d266b8c" };
@@ -89,10 +90,11 @@ function conciseReply(value, itemCount = 0) {
 function createAssistantService({ root, readClient, profile, calendar, observeConnection, apiKey, fetchImpl = globalThis.fetch,
   clock = Date.now, enabled = true, submitFetch = globalThis.fetch, dispatchSpacingMs = 4500, listReferralPartners = () => [],
   welcomeArtRoot = null, welcomeArtFetch = globalThis.fetch, welcomeArtFor = () => false, enrollWelcomeArtFor = () => {},
-  storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null }) {
+  storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null, resultResolver = null }) {
   const busy = new Set(), rates = new Map();
   let stopped = false, timer = null, running = false, renderStoryRunning = false;
   const publicStatus = value => value === RENDER_STORY_QUEUED ? "queued" : value;
+  const results = resultResolver && createAssistantResults({ resolveImage: resultResolver, clock });
   const referrals = createReferralStore(root, listReferralPartners);
   const welcomeArt = welcomeArtRoot && createWelcomeArt({
     root: welcomeArtRoot, apiKey, fetchImpl: welcomeArtFetch, canRun: owner => welcomeArtFor(owner) && readClient(owner)?.ativo === true
@@ -136,14 +138,21 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       storyPackage: storyPackageFor(owner), ...(welcomeArt && welcomeArtFor(owner) ? { preview: welcomeArt.state(ownerHash(owner)) } : {}) };
   }
   function counters(s, l) { return s.counters[l.period] ||= { messages: 0, usd: 0 }; }
-  function wire(s, f, referral) { const c = s.counters[f.period] || { messages: 0, usd: 0 }, messages = [...(referral?.messages || []), ...s.messages].slice(-40); return { ok: true, revision: s.revision,
-    messages, photos: s.photos.slice(-40).map(({ id, name }) => ({ id, name })), draft: s.draft || null,
-    campaigns: s.campaigns.map(c => {
-      const next = s.messages.findIndex(m => m.role === "user" && s.attempts[m.id]?.at > c.createdAt);
+  const visibleMessages = (s, referral) => [...(referral?.messages || []), ...s.messages].slice(-40);
+  function campaignWindow(s, messages) {
+    const ids = new Set(messages.map(message => message.id));
+    return s.campaigns.map(campaign => {
+      const next = s.messages.findIndex(m => m.role === "user" && s.attempts[m.id]?.at > campaign.createdAt);
       const legacyAnchor = next === 0 ? "" : s.messages[next > 0 ? next - 1 : s.messages.length - 1]?.id || "";
-      return { id: c.id, status: publicStatus(c.status), sent: c.items.filter(i => i.state === "sent").length, total: c.items.length,
-        afterMessageId: c.afterMessageId || legacyAnchor, error: c.error || null };
-    }).filter(c => c.status !== "sent" || messages.some(m => m.id === c.afterMessageId)),
+      return { campaign, afterMessageId: campaign.afterMessageId || legacyAnchor };
+    }).filter(({ campaign, afterMessageId }) => publicStatus(campaign.status) !== "sent" || ids.has(afterMessageId));
+  }
+  function wire(s, f, referral) { const c = s.counters[f.period] || { messages: 0, usd: 0 }, messages = visibleMessages(s, referral); return { ok: true, revision: s.revision,
+    messages, photos: s.photos.slice(-40).map(({ id, name }) => ({ id, name })), draft: s.draft || null,
+    campaigns: campaignWindow(s, messages).map(({ campaign: c, afterMessageId }) => ({
+      id: c.id, status: publicStatus(c.status), sent: c.items.filter(i => i.state === "sent").length, total: c.items.length,
+      afterMessageId, error: c.error || null
+    })),
     capabilities: CAPABILITIES, ...(f.preview ? { preview: f.preview } : {}),
     images: f.images, storyImages: f.storyImages, videos: f.videos, connected: f.connected, hasLogo: f.hasLogo, businessType: f.profile?.ramo || "", messageLimit: f.messages,
     messagesUsed: c.messages, budgetReached: c.usd + .01 > f.budgetUsd }; }
@@ -165,6 +174,25 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     const f = await facts(claims);
     const s = load(owner);
     return wire(s, f, referralFor(client, owner, beforeFirstConversation(s)));
+  }
+  function resultWindow(claims, androidVersion) {
+    if (androidVersion !== "125" || !results) fail("results_unavailable", 404);
+    const { owner, client } = session(claims), s = load(owner);
+    const messages = visibleMessages(s, referralFor(client, owner));
+    const ids = new Set(messages.map(message => message.id));
+    const window = campaignWindow(s, messages);
+    // On Android, an unanchored campaign appears after the thread only if it is the last one.
+    const campaigns = window.filter((row, index) => ids.has(row.afterMessageId) || index === window.length - 1)
+      .map(row => row.campaign);
+    return { owner, client, campaigns };
+  }
+  function resultImages(claims, androidVersion) {
+    const { owner, client, campaigns } = resultWindow(claims, androidVersion);
+    return results.list(owner, client, campaigns);
+  }
+  function resultThumbnail(claims, androidVersion, pedidoId) {
+    const { owner, client, campaigns } = resultWindow(claims, androidVersion);
+    return results.thumbnail(owner, client, campaigns, pedidoId);
   }
   async function upload(claims, id, bytes, name) {
     const owner = account(claims); if (!UUID.test(id) || !Buffer.isBuffer(bytes) || !bytes.length || bytes.length > 5 * 1024 * 1024) fail("photo_invalid", 400);
@@ -534,6 +562,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   }
   function start() { welcomeArt?.start(); timer = setInterval(() => processPending().catch(() => {}), 15000); timer.unref(); queueMicrotask(() => processPending().catch(() => {})); }
   function close() { welcomeArt?.close(); stopped = true; if (timer) clearInterval(timer); }
-  return { state, upload, photo, message, confirm, report, preview, startPreview, previewImage, previewDownloaded, processPending, start, close };
+  return { state, upload, photo, message, confirm, report, preview, startPreview, previewImage, previewDownloaded,
+    resultImages, resultThumbnail, processPending, start, close };
 }
 module.exports = { createAssistantService, outputSchema, MODELS, MODEL };

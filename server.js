@@ -4237,6 +4237,10 @@ const companyAssistant = createAssistantService({
   profile: require("./src/company-profile/service").createCompanyProfileService({ baseDir: path.join(DATA_DIR, "company_profiles") }),
   calendar: editCalendarService,
   renderStoryOrders,
+  resultResolver: require("./src/company-assistant/results").createAssistantResultResolver({
+    ordersDir: PEDIDOS_DIR,
+    canDownload: (client, pedido) => !downloadBloqueadoPorCadastro(client) && !isAdminFreeArtOrderHidden(pedido)
+  }),
   observeConnection: claims => productionSocialIntegration.observeEditConnection(claims),
   apiKey: process.env.OPENAI_API_KEY
 });

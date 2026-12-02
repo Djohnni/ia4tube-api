@@ -65,8 +65,9 @@ test("internal Android Story is delivered once through ordinary admission, with 
   assert(renderStoryOrders.selects(owner, "122", [oneStory]));
   assert(renderStoryOrders.selects(owner, "123", [oneStory]));
   assert(renderStoryOrders.selects(owner, "124", [oneStory]));
+  assert(renderStoryOrders.selects(owner, "125", [oneStory]));
   assert(!renderStoryOrders.selects(owner, "120", [oneStory]));
-  assert(!renderStoryOrders.selects(owner, "125", [oneStory]));
+  assert(!renderStoryOrders.selects(owner, "126", [oneStory]));
   assert(!renderStoryOrders.selects(owner, "0124", [oneStory]));
   assert(!renderStoryOrders.selects(owner, undefined, [oneStory]));
   assert(!renderStoryOrders.selects(other, "124", [oneStory]));
@@ -102,7 +103,7 @@ test("internal Android Story is delivered once through ordinary admission, with 
   const draft = (await assistant.message(auth, { requestId: randomUUID(), message: "Crie uma arte para meu espresso", photoIds: [photoId] })).draft;
   const confirmation = { draftId: draft.id, version: draft.version, confirmed: true, items: draft.items.map(({ id, date, time, destination }) =>
     ({ id, date, time, destination, kind: "image" })) };
-  const accepted = await assistant.confirm(auth, confirmation, { androidVersion: "124" });
+  const accepted = await assistant.confirm(auth, confirmation, { androidVersion: "125" });
   assert.equal(accepted.status, "queued");
   let campaign;
   for (let repeat = 0; repeat < 80; repeat++) {

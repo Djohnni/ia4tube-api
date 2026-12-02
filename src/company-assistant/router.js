@@ -3,11 +3,15 @@ const express = require("express"), multer = require("multer");
 function createAssistantRouter({ authenticate, service }) {
   const router = express.Router();
   router.use(authenticate, (_req, res, next) => { res.set("Cache-Control", "private, no-store"); next(); });
-  const call = fn => async (req, res) => { try { res.json(await fn(req)); } catch (e) {
+  const call = (fn, send = (res, value) => res.json(value)) => async (req, res) => { try { send(res, await fn(req)); } catch (e) {
     const status = [400,401,402,403,404,409,413,422,429,503].includes(e.statusCode) ? e.statusCode : 503;
     res.status(status).json({ ok: false, code: /^assistant_[a-z_]+$/.test(e.code || "") ? e.code : "assistant_unavailable" });
   } };
   router.get("/", call(req => service.state(req.user, { androidVersion: req.get("X-IA4tube-Android-Version") })));
+  router.get("/resultados", call(req => service.resultImages(req.user, req.get("X-IA4tube-Android-Version"))));
+  router.get("/resultados/:pedidoId/miniatura", call(req => service.resultThumbnail(req.user,
+    req.get("X-IA4tube-Android-Version"), req.params.pedidoId),
+    (res, image) => res.set("X-Content-Type-Options", "nosniff").type("jpeg").send(image)));
   router.post("/messages", call(req => service.message(req.user, req.body)));
   router.post("/confirm", call(req => service.confirm(req.user, req.body, {
     androidVersion: req.get("X-IA4tube-Android-Version")
