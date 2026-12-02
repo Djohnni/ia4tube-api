@@ -96,7 +96,7 @@ test("authenticated internal chat lists only its visible finished downloadable i
   const stateBefore = fs.readFileSync(statePath(owner));
   const orderBefore = fs.readFileSync(orders.getOrderJsonPath(first.base));
   assert.equal((await get("/resultados", null)).status, 401);
-  for (const version of ["124", "129", "0125", "0126", "0128", ""]) {
+  for (const version of ["124", "130", "0125", "0126", "0128", "0129", ""]) {
     const unavailable = await get("/resultados", owner, version);
     assert.equal(unavailable.status, 404);
     assert.equal((await unavailable.json()).code, "assistant_results_unavailable");
@@ -128,7 +128,8 @@ test("authenticated internal chat lists only its visible finished downloadable i
   assert.equal((await get(thumb(first), owner, "124")).status, 404);
   assert.equal((await get(thumb(first), owner, "127")).status, 200);
   assert.equal((await get(thumb(first), owner, "128")).status, 200);
-  assert.equal((await get(thumb(first), owner, "129")).status, 404);
+  assert.equal((await get(thumb(first), owner, "129")).status, 200);
+  assert.equal((await get(thumb(first), owner, "130")).status, 404);
   assert.equal((await get(thumb(first), owner, "126")).status, 200);
   const jpeg = await get(thumb(first));
   assert.equal(jpeg.status, 200);

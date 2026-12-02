@@ -35,9 +35,9 @@ function fixture(t) {
   };
   const providerCalls = [];
   const services = [];
-  function start(referralPartners, apiKey, listReferralPartners = () => referralPartners) {
+  function start(referralPartners, apiKey, listReferralPartners = () => referralPartners, options = { referralsEnabled: true }) {
     const service = createAssistantService({
-      root, apiKey, listReferralPartners,
+      root, apiKey, listReferralPartners, ...options,
       clock: () => NOW,
       readClient: owner => clients[owner],
       profile: { get: () => ({ profile: { ramo: "Hamburgueria" } }) },
@@ -150,6 +150,35 @@ test("pagination, retries and skipping stay stable across sessions and isolated 
   assert.equal(skipped.messagesUsed, 0);
   assert.equal(clients[GOOGLE].assistant_referral_eligible, true);
   assert.deepEqual(providerCalls, []);
+});
+
+test("referral chat is off by default, preserving attribution and existing retry receipts", async t => {
+  const { root, clients, providerCalls, start } = fixture(t);
+  const enabled = start(PARTNERS);
+  await enabled.state(claims(GOOGLE));
+  const accepted = request("1");
+  const selected = await enabled.message(claims(GOOGLE), accepted);
+  const pending = await enabled.state(claims(WHATSAPP));
+  const attributionFile = fs.readFileSync(referralFile(root, GOOGLE));
+  const pendingFile = fs.readFileSync(referralFile(root, WHATSAPP));
+  clients[EXISTING].assistant_referral_eligible = true;
+
+  const disabled = start(PARTNERS, undefined, undefined, {});
+  for (const owner of [GOOGLE, WHATSAPP, EXISTING]) {
+    assert.deepEqual((await disabled.state(claims(owner))).messages, []);
+  }
+  assert.deepEqual((await disabled.message(claims(GOOGLE), accepted)).messages, []);
+  await assert.rejects(disabled.message(claims(WHATSAPP), request("1")), { code: "assistant_provider_unavailable" });
+  assert.deepEqual(fs.readFileSync(referralFile(root, GOOGLE)), attributionFile);
+  assert.deepEqual(fs.readFileSync(referralFile(root, WHATSAPP)), pendingFile);
+  assert.equal(fs.existsSync(referralFile(root, EXISTING)), false);
+  assert.deepEqual(readReferral(root, GOOGLE).attribution, { ...PARTNERS[0], at: NOW });
+  assert.deepEqual(providerCalls, []);
+
+  const restarted = start(PARTNERS);
+  assert.deepEqual((await restarted.state(claims(GOOGLE))).messages, selected.messages);
+  assert.deepEqual((await restarted.state(claims(WHATSAPP))).messages, pending.messages);
+  assert.match(lastText(await restarted.state(claims(EXISTING))), /Quem indicou/);
 });
 
 test("sending a photo stays in the usual creative flow even when the text is a referral command", async t => {

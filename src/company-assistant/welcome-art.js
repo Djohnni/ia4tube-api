@@ -39,7 +39,7 @@ function createWelcomeArt({ root, apiKey, fetchImpl = globalThis.fetch, canRun =
     return { status: job.status };
   }
 
-  function reserve(key, { owner, draftId, revision, photoId, photos, logo, instructions }) {
+  function reserve(key, { owner, draftId, revision, photoId, photos, logo, instructions, skipLogo = false }) {
     const prior = load(key);
     if (prior) {
       if (prior.draftId !== draftId || prior.revision !== revision || prior.photoId !== photoId)
@@ -47,7 +47,7 @@ function createWelcomeArt({ root, apiKey, fetchImpl = globalThis.fetch, canRun =
       return state(key);
     }
     if (!apiKey) fail("preview_unavailable", 503);
-    if (!Buffer.isBuffer(logo) || !logo.length) fail("logo_required", 422);
+    if (!skipLogo && (!Buffer.isBuffer(logo) || !logo.length)) fail("logo_required", 422);
     if (!photos.length || photos.length > 4) fail("photo_invalid", 400);
     fs.mkdirSync(directory(key), { recursive: true, mode: 0o700 });
     const sources = photos.map((photo, index) => {
@@ -55,8 +55,10 @@ function createWelcomeArt({ root, apiKey, fetchImpl = globalThis.fetch, canRun =
       fs.writeFileSync(path.join(directory(key), filename), photo, { mode: 0o600 });
       return filename;
     });
-    fs.writeFileSync(path.join(directory(key), "logo.png"), logo, { mode: 0o600 });
-    sources.push("logo.png");
+    if (!skipLogo) {
+      fs.writeFileSync(path.join(directory(key), "logo.png"), logo, { mode: 0o600 });
+      sources.push("logo.png");
+    }
     const job = { owner, draftId, revision, photoId, sources, instructions, status: "queued" };
     atomicWriteJson(receipt(key), job);
     queued.set(key, job);

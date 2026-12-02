@@ -4239,6 +4239,7 @@ const companyAssistant = createAssistantService({
   welcomeArtFor: promoRollout.welcomeArtFor,
   enrollWelcomeArtFor: promoRollout.enrollWelcomeArtFor,
   storyPackageFor: promoRollout.storyPackageFor,
+  referralsEnabled: process.env.IA4TUBE_ASSISTANT_REFERRALS_ENABLED === "true",
   listReferralPartners: referralPartners.list,
   enabled: process.env.IA4TUBE_ASSISTANT_ENABLED !== "false",
   readClient: owner => readClientes()[owner],

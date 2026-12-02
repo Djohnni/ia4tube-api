@@ -97,7 +97,8 @@ test("a failure to save promotion enrollment leaves the regular chat available",
   assert.equal(Object.hasOwn(state, "preview"), false);
 });
 
-test("first free art requires a company logo, preserves the draft and downloads without Instagram or calendar", async t => {
+for (const skipLogo of [false, true])
+test(`first free art downloads without Instagram or calendar when the logo is ${skipLogo ? "explicitly skipped" : "provided"}`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ia4tube-welcome-art-"));
   const photoId = uuid();
   const inputs = [];
@@ -141,18 +142,21 @@ test("first free art requires a company logo, preserves the draft and downloads 
     assert.match(reply.messages.at(-1).text, new RegExp(`Temos ${quantity} imagens para Stories`));
   }
   await service.upload(claims, photoId, png, "foto.png");
-  const state = await service.message(claims, { requestId: uuid(), message: "Crie uma oferta por R$ 39,90.", photoIds: [photoId], previewEnabled: true });
+  const state = await service.message(claims, { requestId: uuid(), message: "Crie uma oferta por R$ 39,90.", photoIds: [photoId], previewEnabled: true },
+    skipLogo ? { androidVersion: "129" } : undefined);
   assert.equal(state.draft.items[0].photoId, photoId);
-  assert.match(state.messages.at(-1).text, /Adicionar logo/);
+  assert.match(state.messages.at(-1).text, skipLogo ? /continue sem ela/ : /Adicionar logo/);
   const request = { draftId: state.draft.id, revision: state.draft.version, photoId };
   assert.throws(() => service.startPreview(claims, { ...request, model: "override" }), { code: "assistant_input_invalid" });
+  assert.throws(() => service.startPreview(claims, { ...request, skipLogo: "true" }), { code: "assistant_input_invalid" });
   assert.throws(() => service.startPreview(claims, request), { code: "assistant_logo_required", statusCode: 422 });
   assert.equal(inputs.length, 0);
   assert.equal((await service.state(claims)).draft.id, request.draftId);
   assert.equal(service.preview(claims).preview.status, "available");
-  logo = logoPng;
-  assert.equal(service.startPreview(claims, request).preview.status, "queued");
-  service.startPreview(claims, request);
+  logo = skipLogo ? null : logoPng;
+  const creation = skipLogo ? { ...request, skipLogo: true } : request;
+  assert.equal(service.startPreview(claims, creation).preview.status, "queued");
+  service.startPreview(claims, creation);
   await waitFor(() => service.preview(claims).preview.status === "ready");
   assert.equal(inputs.length, 1);
   assert.equal(inputs[0].get("model"), "gpt-image-2.5-sunburst");
@@ -161,7 +165,12 @@ test("first free art requires a company logo, preserves the draft and downloads 
   assert.equal(inputs[0].get("background"), "opaque");
   assert.match(inputs[0].get("prompt"), /R\$ 39,90/);
   assert.match(inputs[0].get("prompt"), /cenário ou fundo trabalhado/);
-  assert.deepEqual(inputs[0].getAll("image[]").map(f => f.name), ["foto-1.png", "logo.png"]);
+  assert.deepEqual(inputs[0].getAll("image[]").map(f => f.name), skipLogo ? ["foto-1.png"] : ["foto-1.png", "logo.png"]);
+  if (skipLogo) {
+    assert.match(inputs[0].get("prompt"), /continuar sem fornecer logo/);
+    assert.doesNotMatch(inputs[0].get("prompt"), /a logo da imagem/);
+    assert.equal((await service.state(claims)).hasLogo, false);
+  }
   logo = null;
   assert.equal(service.startPreview(claims, request).preview.status, "ready");
   const chunks = [];

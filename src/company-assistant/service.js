@@ -22,7 +22,8 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{1
 const RECEIVER = "https://marcagrande-pedidos-wshgj6ugza-uc.a.run.app/orders";
 const MODELS = { image: "73f8a30b-6cb5-4f82-9e11-6e325941f590", video: "d0591ca4-1c6a-470a-9f78-57ba4d266b8c" };
 const MODEL = "gpt-6-luna";
-const PRIVATE_DOWNLOAD_VERSIONS = new Set(["127", "128"]);
+const WELCOME_DRAFT_VERSIONS = new Set(["128", "129"]);
+const PRIVATE_DOWNLOAD_VERSIONS = new Set(["127", ...WELCOME_DRAFT_VERSIONS]);
 const RESULT_VERSIONS = new Set(["125", "126", ...PRIVATE_DOWNLOAD_VERSIONS]);
 const PRIVATE_DOWNLOAD_QUEUED = "private_download_queued";
 const CAPABILITIES = Object.freeze({ imageFromPhoto: true, videoFromPhoto: true, videoSeconds: 10, combinePhotosOnRequest: true, maxCombinedPhotos: 4,
@@ -35,7 +36,8 @@ const text = (s, max) => typeof s === "string" && s.trim().length <= max && !/[\
 const fields = (v, names) => { if (!v || Object.getPrototypeOf(v) !== Object.prototype || Object.keys(v).some(k => !names.includes(k))) fail("input_invalid", 400); };
 const freePreviewAvailable = f => f.preview?.status === "available" &&
   (!f.connected && !(f.downloadImages || f.downloadVideos) || (f.images === 0 && f.videos === 0));
-const freePreviewDraftReply = hasLogo => hasLogo ? "Sua arte está preparada. Toque em Criar arte grátis."
+const freePreviewDraftReply = (hasLogo, androidVersion) => hasLogo ? "Sua arte está preparada. Toque em Criar arte grátis."
+  : androidVersion === "129" ? "Sua arte está preparada. Adicione sua logo ou continue sem ela."
   : "Sua arte está preparada. Toque em Adicionar logo para criar.";
 const outputSchema = { type: "object", additionalProperties: false, required: ["reply", "photoDescriptions", "items"], properties: {
   reply: { type: "string", maxLength: 120 }, photoDescriptions: { type: "array", items: { type: "object", additionalProperties: false,
@@ -98,7 +100,8 @@ function conciseReply(value, itemCount = 0, privateDownloads = false) {
 }
 
 function createAssistantService({ root, readClient, profile, calendar, observeConnection, apiKey, fetchImpl = globalThis.fetch,
-  clock = Date.now, enabled = true, submitFetch = globalThis.fetch, dispatchSpacingMs = 4500, listReferralPartners = () => [],
+  clock = Date.now, enabled = true, submitFetch = globalThis.fetch, dispatchSpacingMs = 4500,
+  referralsEnabled = false, listReferralPartners = () => [],
   welcomeArtRoot = null, welcomeArtFetch = globalThis.fetch, welcomeArtFor = () => false, enrollWelcomeArtFor = () => {},
   storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null, resultResolver = null, privateMedia = null }) {
   const busy = new Set(), rates = new Map();
@@ -189,12 +192,13 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     catch { /* Failure to register the promotion must not interrupt the chat. */ }
     const f = await facts(claims, privateDownloadsFor(androidVersion));
     const s = load(owner);
-    return wire(s, f, referralFor(client, owner, beforeFirstConversation(s)));
+    const referral = referralsEnabled ? referralFor(client, owner, beforeFirstConversation(s)) : null;
+    return wire(s, f, referral);
   }
   function resultWindow(claims, androidVersion) {
     if (!RESULT_VERSIONS.has(androidVersion) || !results) fail("results_unavailable", 404);
     const { owner, client } = session(claims), s = load(owner);
-    const messages = visibleMessages(s, referralFor(client, owner));
+    const messages = visibleMessages(s, referralsEnabled ? referralFor(client, owner) : null);
     const ids = new Set(messages.map(message => message.id));
     const window = campaignWindow(s, messages);
     // On Android, an unanchored campaign appears after the thread only if it is the last one.
@@ -263,8 +267,9 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   }
   function startPreview(claims, input) {
     const key = previewKey(claims), owner = account(claims);
-    fields(input, ["draftId", "revision", "photoId"]);
-    if (!UUID.test(input.draftId) || !UUID.test(input.photoId) || !Number.isSafeInteger(input.revision))
+    fields(input, ["draftId", "revision", "photoId", "skipLogo"]);
+    if (!UUID.test(input.draftId) || !UUID.test(input.photoId) || !Number.isSafeInteger(input.revision) ||
+        (input.skipLogo !== undefined && typeof input.skipLogo !== "boolean"))
       fail("input_invalid", 400);
     if (busy.has(owner)) fail("busy");
     const s = load(owner), d = s.draft;
@@ -277,9 +282,10 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       fail("preview_draft_changed");
     }
     const photos = sourceIds(item).map(id => photo(claims, id));
-    const logo = profile.get(owner)?.profile?.has_logo === true ? profile.logo(owner) : null;
-    const instructions = buildWelcomeArtPrompt({ clientRequest: d.clientRequest, item, photoCount: photos.length });
-    const result = welcomeArt.reserve(key, { ...input, owner, photos, logo, instructions });
+    const skipLogo = input.skipLogo === true;
+    const logo = !skipLogo && profile.get(owner)?.profile?.has_logo === true ? profile.logo(owner) : null;
+    const instructions = buildWelcomeArtPrompt({ clientRequest: d.clientRequest, item, photoCount: photos.length, skipLogo });
+    const result = welcomeArt.reserve(key, { ...input, owner, photos, logo, instructions, skipLogo });
     const remaining = d.items.filter(row => row.id !== item.id);
     if (remaining.length) s.draft = { ...d, version: d.version + 1, items: remaining };
     else {
@@ -322,7 +328,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   function report(claims, input) {
     const { owner, client } = session(claims); fields(input, ["messageId"]);
     if (!UUID.test(input.messageId)) fail("input_invalid", 400);
-    if (referrals.report(ownerHash(owner), referralFor(client, owner), input.messageId, clock())) return { ok: true };
+    if (referralsEnabled && referrals.report(ownerHash(owner), referralFor(client, owner), input.messageId, clock())) return { ok: true };
     const s = load(owner); if (!s.messages.some(m => m.id === input.messageId && m.role === "assistant")) fail("input_invalid", 400);
     s.reports ||= []; if (!s.reports.some(r => r.messageId === input.messageId)) { s.reports.push({ messageId: input.messageId, at: clock() }); save(owner, s); }
     return { ok: true };
@@ -336,8 +342,10 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     if (busy.has(owner)) fail("busy"); busy.add(owner);
     try {
       let s = load(owner); const prior = s.attempts[input.requestId];
-      const referral = referralFor(client, owner);
-      const priorReferral = referral?.requests[input.requestId];
+      // Keep recognizing already accepted retries even when the referral chat is hidden.
+      const referralRecord = referralFor(client, owner);
+      const priorReferral = referralRecord?.requests[input.requestId];
+      const referral = referralsEnabled ? referralRecord : null;
       if (prior || priorReferral) {
         if ((prior?.fingerprint || priorReferral) !== fingerprint) fail("request_conflict");
         if (prior && prior.state !== "completed") fail("attempt_preserved");
@@ -352,9 +360,9 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       if (restart || s.draft?.items?.length) {
         // Obtain the ordinary read-only view before writing the command receipt.
         const f = await facts(claims, privateDownloadsFor(androidVersion));
-        const pendingFreePreview = androidVersion === "128" && input.previewEnabled === true && freePreviewAvailable(f) &&
+        const pendingFreePreview = WELCOME_DRAFT_VERSIONS.has(androidVersion) && input.previewEnabled === true && freePreviewAvailable(f) &&
           s.draft?.items?.some(item => item.kind === "image" && item.photoId);
-        let reply = pendingFreePreview ? freePreviewDraftReply(f.hasLogo) : PENDING_NOTICE;
+        let reply = pendingFreePreview ? freePreviewDraftReply(f.hasLogo, androidVersion) : PENDING_NOTICE;
         if (restart) {
           const cleared = clearUnsentPreparation(s, input.requestId, clock());
           reply = input.photoIds.length ? "Preparação reiniciada. Diga o que quer criar com as fotos que acabou de enviar."
@@ -388,7 +396,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       let preferredPhotoIds = input.photoIds.length ? input.photoIds : creativeContext.lastPhotoIds.length ? creativeContext.lastPhotoIds : s.draft?.items?.flatMap(sourceIds) || [];
       let photoComposition = compositionContext(msg, input.photoIds, preferredPhotoIds, s.draft);
       const onlyPreview = input.previewEnabled === true && !helpOnly && freePreviewAvailable(f);
-      const internalWelcomeDraft = onlyPreview && androidVersion === "128";
+      const internalWelcomeDraft = onlyPreview && WELCOME_DRAFT_VERSIONS.has(androidVersion);
       const creation = onlyPreview ? { ...f, images: 1, storyImages: 0, videos: 0, standalone: 0 } : f;
       if (onlyPreview && photoComposition.mode === "separate") {
         preferredPhotoIds = preferredPhotoIds.slice(0, 1);
@@ -440,7 +448,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         }
         const items = validateItems(helpOnly ? [] : out.items, s, creation, allowedPhotoIds,
           helpOnly ? { mode: "separate", photoIds: [] } : photoComposition);
-        const reply = onlyPreview && items.length ? freePreviewDraftReply(f.hasLogo) :
+        const reply = onlyPreview && items.length ? freePreviewDraftReply(f.hasLogo, androidVersion) :
           conciseReply(missingLogoReply ? "Adicione a logo em Mais > Perfil da empresa e envie a foto de novo." :
             helpOnly && out.items?.length ? "Me diga qual tela ou mensagem aparece para eu orientar o próximo passo." : out.reply, items.length, f.privateDownloads);
         if (!reply) fail("provider_unavailable", 503);
