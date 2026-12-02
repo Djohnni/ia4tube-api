@@ -30,11 +30,11 @@ async function waitFor(predicate) {
 test("only an active authenticated session on the configured Android version enrolls, once per account across restarts", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ia4tube-welcome-enrollment-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const env = { IA4TUBE_WELCOME_ART_ENABLED: "true", IA4TUBE_WELCOME_ART_TEST_VERSION: "117,118,119,128,129,130",
+  const env = { IA4TUBE_WELCOME_ART_ENABLED: "true", IA4TUBE_WELCOME_ART_TEST_VERSION: "117,118,119,128,129,130,131",
     IA4TUBE_PROMO_INTERNAL_ACCOUNTS: "old-test-owner" };
   const enrollment = { internalWelcomeRoot: path.join(root, "enrollment") };
   const rollout = createPromoRollout(env, enrollment);
-  const clients = { alpha: { ativo: true }, beta: { ativo: true }, google_new130: { ativo: true }, public: { ativo: true },
+  const clients = { alpha: { ativo: true }, beta: { ativo: true }, google_new130: { ativo: true }, google_new131: { ativo: true }, public: { ativo: true },
     inactive: { ativo: false }, unfinished: { ativo: true, cadastro_automatico: true, conta_finalizada: false } };
   const session = createProductionSession({ secret: "synthetic-welcome-test-secret-not-a-live-key", readClients: () => clients });
   const app = express();
@@ -57,21 +57,21 @@ test("only an active authenticated session on the configured Android version enr
   assert.equal((await state(null, "117")).status, 401);
   assert.equal((await state("inactive", "117")).status, 401);
   assert.equal((await state("unfinished", "117")).status, 401);
-  for (const version of [undefined, "113", "117, 117", "127", "131", "0130"]) {
+  for (const version of [undefined, "113", "117, 117", "127", "132", "0130", "0131"]) {
     const publicState = await state("public", version);
     assert.equal(publicState.status, 200);
     assert.equal(Object.hasOwn(publicState.data, "preview"), false);
   }
   assert.equal(fs.existsSync(enrollment.internalWelcomeRoot), false);
-  for (const [id, version] of [["alpha", "117"], ["beta", "118"], ["google_new130", "130"]]) {
+  for (const [id, version] of [["alpha", "117"], ["beta", "118"], ["google_new130", "130"], ["google_new131", "131"]]) {
     assert.equal((await state(id, version)).data.preview.status, "available");
     assert.equal((await state(id, version)).data.preview.status, "available");
   }
   const markers = fs.readdirSync(enrollment.internalWelcomeRoot);
-  assert.equal(markers.length, 3);
+  assert.equal(markers.length, 4);
   assert.ok(markers.every(marker => /^[a-f0-9]{64}$/.test(marker)));
   const restarted = createPromoRollout(env, enrollment);
-  for (const id of ["alpha", "beta", "google_new130"]) {
+  for (const id of ["alpha", "beta", "google_new130", "google_new131"]) {
     assert.equal(restarted.welcomeArtFor(id), true);
     assert.equal(restarted.storyPackageFor(id).quantity, 5);
   }
@@ -97,7 +97,7 @@ test("a failure to save promotion enrollment leaves the regular chat available",
   assert.equal(Object.hasOwn(state, "preview"), false);
 });
 
-for (const [androidVersion, skipLogo] of [[undefined, false], ["129", true], ["130", true]])
+for (const [androidVersion, skipLogo] of [[undefined, false], ["129", true], ["130", true], ["131", true]])
 test(`${androidVersion || "legacy Android"}: first free art downloads without Instagram or calendar when the logo is ${skipLogo ? "explicitly skipped" : "provided"}`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ia4tube-welcome-art-"));
   const photoId = uuid();
@@ -208,7 +208,7 @@ test("uncertain image generation is preserved across restart and makes no furthe
   assert.equal(calls, 1);
 });
 
-for (const androidVersion of ["128", "130"])
+for (const androidVersion of ["128", "130", "131"])
 test(`Android ${androidVersion} keeps the attached free-art draft when the model only asks for a logo`, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ia4tube-welcome-missing-logo-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -248,8 +248,8 @@ test(`Android ${androidVersion} keeps the attached free-art draft when the model
   assert.equal(state.draft.items.length, 1);
   assert.equal(state.draft.items[0].kind, "image");
   assert.equal(state.draft.items[0].photoId, photoId);
-  const expectedReply = androidVersion === "130" ? "Sua arte está preparada. Adicione sua logo ou continue sem ela."
-    : "Sua arte está preparada. Toque em Adicionar logo para criar.";
+  const expectedReply = androidVersion === "128" ? "Sua arte está preparada. Toque em Adicionar logo para criar."
+    : "Sua arte está preparada. Adicione sua logo ou continue sem ela.";
   assert.equal(state.messages.at(-1).text, expectedReply);
   assert.throws(() => service.startPreview(session, { draftId: state.draft.id, revision: state.draft.version, photoId }),
     { code: "assistant_logo_required", statusCode: 422 });

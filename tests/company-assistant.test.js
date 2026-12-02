@@ -86,7 +86,7 @@ test("photo instruction becomes a reviewable draft without creating an order",as
   const id=s.messages.find(m=>m.role==="assistant").id;assert.deepEqual(f.service.report(claims(),{messageId:id}),{ok:true});
 });
 
-for (const version of ["127", "128", "129", "130"])
+for (const version of ["127", "128", "129", "130", "131"])
 for (const kind of ["image", "video"]) test(`${version}: ${kind} can be requested privately without Instagram, a date or a calendar order`, async t => {
   const reserved=new Set(),produced=[];
   let enabled=true;

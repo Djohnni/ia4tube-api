@@ -9,7 +9,7 @@ const { admissionOrderId, canonicalJson, hash, UUID } = require("../company-edit
 const { buildWelcomeArtPrompt } = require("./welcome-art-prompt");
 const { createRenderStoryImage } = require("./render-story-image");
 
-const INTERNAL_VERSIONS = new Set(["121", "122", "123", "124", "125", "126", "127", "128", "129", "130"]);
+const INTERNAL_VERSIONS = new Set(["121", "122", "123", "124", "125", "126", "127", "128", "129", "130", "131"]);
 const TEST_ACCOUNT = "6c011b41a3266eee2344ac3e509e4eb7bbcda70f6106e14f3c178f2ef5956410";
 const QUEUED = "render_story_queued";
 

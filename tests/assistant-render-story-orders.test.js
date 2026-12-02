@@ -72,7 +72,8 @@ test("internal Android Story is delivered once through ordinary admission, with 
   assert(renderStoryOrders.selects(owner, "128", [oneStory]));
   assert(renderStoryOrders.selects(owner, "129", [oneStory]));
   assert(renderStoryOrders.selects(owner, "130", [oneStory]));
-  assert(!renderStoryOrders.selects(owner, "131", [oneStory]));
+  assert(renderStoryOrders.selects(owner, "131", [oneStory]));
+  assert(!renderStoryOrders.selects(owner, "132", [oneStory]));
   assert(!renderStoryOrders.selects(owner, "0124", [oneStory]));
   assert(!renderStoryOrders.selects(owner, undefined, [oneStory]));
   assert(!renderStoryOrders.selects(other, "124", [oneStory]));
