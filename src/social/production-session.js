@@ -10,17 +10,31 @@ function validOwner(owner) {
     owner !== "." && owner !== ".." && !/[\/\\?#\u0000-\u0020\u007f]/.test(owner);
 }
 
+function isGoogleSubjectForOwner(owner, subject) {
+  return validOwner(owner) && typeof subject === "string" && subject.length > 0 &&
+    !/[^\w-]/.test(subject) && owner === `google_${subject}`;
+}
+
 function createProductionSession({ secret, readClients }) {
   if (typeof secret !== "string" || secret.length < 32 || typeof readClients !== "function") {
     throw new TypeError("Configuracao de sessao social invalida.");
   }
-  function sign(owner) {
+  function issueToken(owner, extraClaims) {
     if (!validOwner(owner)) throw new TypeError("Identidade de sessao invalida.");
     // The product still has exactly one owner per company. Never use a company
     // submitted by an HTTP client or silently upgrade a legacy signed token.
-    return jwt.sign({ whatsapp: owner, sub: owner, company_id: owner, token_version: 2 },
+    return jwt.sign({ ...extraClaims, whatsapp: owner, sub: owner, company_id: owner, token_version: 2 },
       secret, { algorithm: "HS256", expiresIn: "7d", issuer: ISSUER,
         audience: AUDIENCE, jwtid: crypto.randomUUID() });
+  }
+  function sign(owner) {
+    return issueToken(owner);
+  }
+  function signGoogle(owner, verifiedSubject) {
+    if (!isGoogleSubjectForOwner(owner, verifiedSubject)) {
+      throw new TypeError("Identidade Google verificada invalida.");
+    }
+    return issueToken(owner, { google_campaign_sub: verifiedSubject });
   }
   function authenticate(req, res, next) {
     try {
@@ -43,7 +57,7 @@ function createProductionSession({ secret, readClients }) {
       return res.status(401).json({ ok: false, code: "social_session_login_required" });
     }
   }
-  return Object.freeze({ sign, authenticate });
+  return Object.freeze({ sign, signGoogle, authenticate });
 }
 
-module.exports = { AUDIENCE, ISSUER, createProductionSession };
+module.exports = { AUDIENCE, ISSUER, createProductionSession, isGoogleSubjectForOwner };

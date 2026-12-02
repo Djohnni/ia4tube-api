@@ -7,17 +7,18 @@ const os = require("node:os");
 const crypto = require("node:crypto");
 const jwt = require("jsonwebtoken");
 const { createProductionSession } = require("../src/social/production-session");
+const { authenticatedGoogleSubject, storedGoogleSubject } = require("../src/company-assistant/day-image-google");
 const { createProductionMedia, realReviewerUploadJpegDimensions } = require("../src/social/production-media");
 const { loadInstagramOAuthConfig } = require("../src/social/oauth/instagram-config");
 const secret = crypto.randomBytes(40).toString("base64");
 const owner = "synthetic-owner";
 const clients = { [owner]: { ativo: true } };
 const session = createProductionSession({ secret, readClients: () => clients });
-function check(token) {
+function check(token, verifier = session) {
   const req = { headers: { authorization: `Bearer ${token}` } };
   const res = { status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
   let next = false;
-  session.authenticate(req, res, () => { next = true; });
+  verifier.authenticate(req, res, () => { next = true; });
   return { req, res, next };
 }
 test("fresh owner session is v2 and cannot choose another company", () => {
@@ -26,6 +27,38 @@ test("fresh owner session is v2 and cannot choose another company", () => {
   assert.equal(result.req.user.company_id, owner);
   assert.equal(result.req.user.token_version, 2);
   assert.equal(Object.isFrozen(result.req.user), true);
+});
+test("only Google sign-in proves its canonical subject for an active Google account", () => {
+  const subject = "123456789012345678901";
+  const googleOwner = `google_${subject}`;
+  const googleClient = { ativo: true, login_tipo: "google", google_id: subject };
+  const verifier = createProductionSession({ secret, readClients: () => ({ [googleOwner]: googleClient }) });
+  const google = check(verifier.signGoogle(googleOwner, subject), verifier);
+  const ordinary = check(verifier.sign(googleOwner), verifier);
+  assert.equal(google.next, true);
+  assert.equal(ordinary.next, true);
+  for (const name of ["whatsapp", "sub", "company_id", "token_version", "iss", "aud"]) {
+    assert.equal(google.req.user[name], ordinary.req.user[name]);
+  }
+  assert.equal(authenticatedGoogleSubject(google.req.user, googleClient), subject);
+  assert.equal(authenticatedGoogleSubject(ordinary.req.user, googleClient), "");
+  assert.equal(storedGoogleSubject(googleOwner, googleClient), subject);
+  assert.equal(authenticatedGoogleSubject({ ...google.req.user, google_campaign_sub: "other" }, googleClient), "");
+  assert.equal(authenticatedGoogleSubject({ ...google.req.user, company_id: owner }, googleClient), "");
+  for (const changed of [
+    { ativo: false }, { login_tipo: "whatsapp" }, { google_id: "other" },
+    { cadastro_automatico: true, conta_finalizada: false }
+  ]) {
+    const invalidClient = { ...googleClient, ...changed };
+    assert.equal(authenticatedGoogleSubject(google.req.user, invalidClient), "");
+    assert.equal(storedGoogleSubject(googleOwner, invalidClient), "");
+  }
+});
+test("Google signing rejects unrelated owners and noncanonical subjects", () => {
+  assert.throws(() => session.signGoogle(owner, "12345"), TypeError);
+  assert.throws(() => session.signGoogle("google_12345", "12346"), TypeError);
+  assert.throws(() => session.signGoogle("google_12345", "12345\n"), TypeError);
+  assert.throws(() => session.signGoogle("google_12345", 12345), TypeError);
 });
 for (const alteration of [{company_id:"another"}, {sub:"another"}, {token_version:1}, {iss:"wrong"}, {aud:"wrong"}, {jti:"short"}]) {
   test(`reject mismatched social session ${Object.keys(alteration)[0]}`, () => {

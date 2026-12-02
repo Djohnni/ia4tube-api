@@ -86,6 +86,7 @@ function requireJwtSecret(env = process.env) {
 const JWT_SECRET = requireJwtSecret();
 const { createProductionSession } = require("./src/social/production-session");
 const productionSession = createProductionSession({ secret: JWT_SECRET, readClients: readClientes });
+const { storedGoogleSubject } = require("./src/company-assistant/day-image-google");
 
 // ===== DATA STORAGE (RENDER DISK) =====
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "dados");
@@ -2007,7 +2008,9 @@ app.post("/auth/google", async (req, res) => {
     }
 
     await productionSocialIntegration.afterAuthentication(chaveCliente);
-    const token = productionSession.sign(chaveCliente);
+    const verifiedSubject = storedGoogleSubject(chaveCliente, c);
+    const token = verifiedSubject && verifiedSubject === google.sub
+      ? productionSession.signGoogle(chaveCliente, verifiedSubject) : productionSession.sign(chaveCliente);
 
     return res.json({
       ok: true,
@@ -4226,12 +4229,20 @@ const renderStoryOrders = process.env.RENDER === "true" && process.env.IA4TUBE_R
     readClient: owner => readClientes()[owner], modelId: assistantEditModels.image
   }) : null;
 const assistantPrivateDownloadsEnabled = process.env.IA4TUBE_ASSISTANT_PRIVATE_DOWNLOADS === "true";
+const dayImagePromo = process.env.RENDER === "true"
+  ? require("./src/company-assistant/day-image-promo").createDayImagePromo({
+    root: path.join(DATA_DIR, "private", "assistant_google_image_day_promo"),
+    enabled: process.env.IA4TUBE_GOOGLE_IMAGE_PROMO_ENABLED === "true",
+    day: process.env.IA4TUBE_GOOGLE_IMAGE_PROMO_DATE
+  }) : null;
 const assistantPrivateMedia = process.env.RENDER === "true"
   ? require("./src/company-assistant/private-media").createAssistantPrivateMedia({
     root: path.join(DATA_DIR, "private", "assistant_downloads"),
     apiKey: assistantPrivateDownloadsEnabled ? process.env.OPENAI_API_KEY : undefined,
     readClients: readClientes, writeClients: value => atomicWriteJson(CLIENTES_FILE, value),
-    videoEnabled: assistantPrivateDownloadsEnabled && process.env.IA4TUBE_ASSISTANT_PRIVATE_VIDEO === "true"
+    videoEnabled: assistantPrivateDownloadsEnabled && process.env.IA4TUBE_ASSISTANT_PRIVATE_VIDEO === "true",
+    hasPromoReservation: (owner, requestId, promoDay, client) =>
+      dayImagePromo?.hasReservation(storedGoogleSubject(owner, client), requestId, promoDay) === true
   }) : null;
 const companyAssistant = createAssistantService({
   root: ASSISTANT_DIR,
@@ -4247,6 +4258,7 @@ const companyAssistant = createAssistantService({
   calendar: editCalendarService,
   renderStoryOrders,
   privateMedia: assistantPrivateMedia,
+  dayImagePromo,
   resultResolver: require("./src/company-assistant/results").createAssistantResultResolver({
     ordersDir: PEDIDOS_DIR,
     canDownload: (client, pedido) => !downloadBloqueadoPorCadastro(client) && !isAdminFreeArtOrderHidden(pedido)

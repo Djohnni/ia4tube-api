@@ -18,6 +18,8 @@ const { buildWelcomeArtPrompt } = require("./welcome-art-prompt");
 const { QUEUED: RENDER_STORY_QUEUED } = require("./render-story-orders");
 const { createAssistantResults } = require("./results");
 const { privateResultSet, privateResult } = require("./private-results");
+const { authenticatedGoogleSubject } = require("./day-image-google");
+const { writeImmutable } = require("./private-media");
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const RECEIVER = "https://marcagrande-pedidos-wshgj6ugza-uc.a.run.app/orders";
 const MODELS = { image: "73f8a30b-6cb5-4f82-9e11-6e325941f590", video: "d0591ca4-1c6a-470a-9f78-57ba4d266b8c" };
@@ -40,6 +42,9 @@ const freePreviewAvailable = f => f.preview?.status === "available" &&
 const freePreviewDraftReply = (hasLogo, androidVersion) => hasLogo ? "Sua arte está preparada. Toque em Criar arte grátis."
   : WELCOME_OPTIONAL_LOGO_VERSIONS.has(androidVersion) ? "Sua arte está preparada. Adicione sua logo ou continue sem ela."
   : "Sua arte está preparada. Toque em Adicionar logo para criar.";
+const dayOfferText = offer => offer.remaining > 0
+  ? `Hoje você tem ${offer.remaining} ${offer.remaining === 1 ? "imagem grátis" : "imagens grátis"} para baixar. Envie suas fotos até 23h59.`
+  : offer.reason === "campaign_limit" ? "As imagens desta promoção já foram reservadas." : "Você já usou as suas 5 imagens desta promoção.";
 const outputSchema = { type: "object", additionalProperties: false, required: ["reply", "photoDescriptions", "items"], properties: {
   reply: { type: "string", maxLength: 120 }, photoDescriptions: { type: "array", items: { type: "object", additionalProperties: false,
     required: ["photoId", "description"], properties: { photoId: { type: "string" }, description: { type: "string" } } } },
@@ -104,9 +109,10 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   clock = Date.now, enabled = true, submitFetch = globalThis.fetch, dispatchSpacingMs = 4500,
   referralsEnabled = false, listReferralPartners = () => [],
   welcomeArtRoot = null, welcomeArtFetch = globalThis.fetch, welcomeArtFor = () => false, enrollWelcomeArtFor = () => {},
-  storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null, resultResolver = null, privateMedia = null }) {
+  storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null, resultResolver = null, privateMedia = null,
+  dayImagePromo = null }) {
   const busy = new Set(), rates = new Map();
-  let stopped = false, timer = null, running = false, renderStoryRunning = false, privateRunning = false;
+  let stopped = false, timer = null, running = false, renderStoryRunning = false, privateRunning = false, dayPromoRunning = false;
   const privateDownloadsFor = version => PRIVATE_DOWNLOAD_VERSIONS.has(version) && privateMedia?.canProduce("image") === true;
   const publicStatus = value => [RENDER_STORY_QUEUED, PRIVATE_DOWNLOAD_QUEUED].includes(value) ? "queued" : value;
   const results = resultResolver && createAssistantResults({ resolveImage: resultResolver, clock });
@@ -143,16 +149,25 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   }
   const downloadLimits = limits => ({ privateDownloads: true, downloadImages: limits.images,
     downloadVideos: privateMedia.canProduce("video") ? limits.videos : 0 });
-  async function facts(claims, privateDownloads = false) {
-    const owner = account(claims), l = limits(owner);
+  async function facts(claims, privateDownloads = false, includeDayPromo = true) {
+    const { owner, client } = session(claims), l = limits(owner);
     let connected = false; try { const c = await observeConnection(claims); connected = c?.state === "connected" && c?.health === "healthy"; } catch {}
     const availability = await calendar.availability(claims);
     const trial = connected && typeof calendar.assistantTrialRemaining === "function" ? await calendar.assistantTrialRemaining(claims) :
       (availability.availability?.canImage === true && l.images === 0 ? 1 : 0);
-    const imageCount = l.images + trial + l.storyImages;
+    let dayPromo = null;
+    const subject = includeDayPromo && privateDownloads && dayImagePromo && authenticatedGoogleSubject(claims, client);
+    if (subject) {
+      try {
+        const offer = dayImagePromo.status(subject);
+        if (offer.active) dayPromo = offer;
+      } catch { /* An unavailable campaign must leave the regular chat usable. */ }
+    }
+    const freeDownloads = dayPromo?.remaining || 0;
+    const imageCount = l.images + trial + l.storyImages + freeDownloads;
     let p = { profile: {} }; try { p = profile.get(owner); } catch {}
-    return { ...l, images: imageCount, trialImages: trial, connected, hasLogo: p.profile?.has_logo === true, profile: p.profile || {},
-      ...(privateDownloads ? downloadLimits(l) : {}),
+    return { ...l, images: imageCount, trialImages: trial, connected, hasLogo: p.profile?.has_logo === true, profile: p.profile || {}, dayPromo,
+      ...(privateDownloads ? downloadLimits({ ...l, images: l.images + freeDownloads }) : {}),
       storyPackage: storyPackageFor(owner), ...(welcomeArt && welcomeArtFor(owner) ? { preview: welcomeArt.state(ownerHash(owner)) } : {}) };
   }
   function counters(s, l) { return s.counters[l.period] ||= { messages: 0, usd: 0 }; }
@@ -165,8 +180,14 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       return { campaign, afterMessageId: campaign.afterMessageId || legacyAnchor };
     }).filter(({ campaign, afterMessageId }) => publicStatus(campaign.status) !== "sent" || ids.has(afterMessageId));
   }
-  function wire(s, f, referral) { const c = s.counters[f.period] || { messages: 0, usd: 0 }, messages = visibleMessages(s, referral); return { ok: true, revision: s.revision,
-    messages, photos: s.photos.slice(-40).map(({ id, name }) => ({ id, name })), draft: s.draft || null,
+  function wire(s, f, referral) { const c = s.counters[f.period] || { messages: 0, usd: 0 }, messages = visibleMessages(s, referral);
+    const offer = f.dayPromo;
+    const notice = offer?.remaining > 0 && !s.draft && s.campaigns.length === 0 ? {
+      id: `google-image-promo-${offer.day}`, role: "assistant", photoIds: [],
+      text: dayOfferText(offer)
+    } : null;
+    return { ok: true, revision: s.revision,
+    messages: notice ? [notice, ...messages.slice(-39)] : messages, photos: s.photos.slice(-40).map(({ id, name }) => ({ id, name })), draft: s.draft || null,
     campaigns: campaignWindow(s, messages).map(({ campaign: c, afterMessageId }) => ({
       id: c.id, status: publicStatus(c.status), sent: c.items.filter(i => i.state === "sent").length, total: c.items.length,
       afterMessageId, error: c.error || null,
@@ -384,7 +405,8 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       const helpOnly = !input.photoIds.length && isHelpQuestion(msg);
       const questionContext = { topic: s.assistanceTopic || "", pendingDraft: !!s.draft };
       const productReply = helpOnly ? resolveProductReply(msg, f, questionContext) : null;
-      const helpReply = helpOnly ? simpleHelpReply(msg, f, questionContext) : null;
+      const helpReply = helpOnly && f.dayPromo && productReply?.topic === "trial" && !/v[ií]deo/i.test(msg)
+        ? dayOfferText(f.dayPromo) : helpOnly ? simpleHelpReply(msg, f, questionContext) : null;
       if (helpReply) {
         // Answer known app questions without a provider call or changing the pending proposal.
         c.messages++;
@@ -449,7 +471,9 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         }
         const items = validateItems(helpOnly ? [] : out.items, s, creation, allowedPhotoIds,
           helpOnly ? { mode: "separate", photoIds: [] } : photoComposition);
-        const reply = onlyPreview && items.length ? freePreviewDraftReply(f.hasLogo, androidVersion) :
+        const promoDraft = f.dayPromo?.remaining > 0 && items.length > 0 && items.every(item => item.kind === "image");
+        const reply = promoDraft ? `Seu bônus tem ${f.dayPromo.remaining} ${f.dayPromo.remaining === 1 ? "arte" : "artes"} até 23h59. Toque em Continuar para criar.` :
+          onlyPreview && items.length ? freePreviewDraftReply(f.hasLogo, androidVersion) :
           conciseReply(missingLogoReply ? "Adicione a logo em Mais > Perfil da empresa e envie a foto de novo." :
             helpOnly && out.items?.length ? "Me diga qual tela ou mensagem aparece para eu orientar o próximo passo." : out.reply, items.length, f.privateDownloads);
         if (!reply) fail("provider_unavailable", 503);
@@ -460,7 +484,8 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
           if (allowedPhotoIds.has(d.photoId) && !liveContext.photoDescriptions[d.photoId]) liveContext.photoDescriptions[d.photoId] = text(d.description, 700);
         }
         for (const item of items) if (sourceIds(item).length > 1) item.sourceDescriptions = sourceIds(item).map(id => liveContext.photoDescriptions[id] || "");
-        if (items.length) s.draft = { id: crypto.randomUUID(), version: (s.draft?.version || 0) + 1, clientRequest: msg, items };
+        if (items.length) s.draft = { id: crypto.randomUUID(), version: (s.draft?.version || 0) + 1, clientRequest: msg, items,
+          ...(promoDraft ? { promoDay: f.dayPromo.day } : {}) };
         else if (discardRequested(msg)) s.draft = null;
         if (items.length) s.assistanceTopic = "creation";
         appendContextMessages(s, { id: crypto.randomUUID(), role: "assistant", text: reply, photoIds: [] });
@@ -474,7 +499,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     } finally { busy.delete(owner); }
   }
   async function confirm(claims, input, { androidVersion } = {}) {
-    const owner = account(claims); fields(input, ["draftId", "version", "items", "confirmed"]);
+    const { owner, client } = session(claims); fields(input, ["draftId", "version", "items", "confirmed"]);
     if (input.confirmed !== true || !UUID.test(input.draftId) || !Number.isSafeInteger(input.version)) fail("confirmation_required", 400);
     if (busy.has(owner)) fail("busy"); busy.add(owner);
     try {
@@ -487,7 +512,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       if (canDownload && input.items.every(item => item?.destination === "download")) {
         const available = limits(owner);
         f = { ...available, ...downloadLimits(available), hasLogo: profile.get(owner)?.profile?.has_logo === true };
-      } else f = await facts(claims, canDownload);
+      } else f = await facts(claims, canDownload, false);
       if (!f.hasLogo) fail("logo_required", 422);
       if (!canDownload && !f.connected) fail("instagram_required", 422);
       const items = d.items.map((item, n) => {
@@ -506,18 +531,25 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         const at = dateTime(v.date, v.time); if (at <= clock() || at > clock() + 179 * 864e5) fail("schedule_invalid", 400);
         return { ...item, kind, imageText, date: v.date, time: v.time, destination: v.destination, state: "pending" };
       });
-      assertBalances(items, f);
       const downloads = items.filter(item => item.destination === "download");
       const downloadImages = downloads.filter(item => item.kind === "image").length;
-      if (downloadImages > (f.downloadImages || 0) || downloads.length - downloadImages > (f.downloadVideos || 0)) fail("balance_required", 402);
-      if (downloads.length) {
-        const balance = privateMedia.balances(owner);
-        if (balance.sharedMonthly && downloads.length > Math.max(balance.images, balance.videos) + balance.standalone)
-          fail("balance_required", 402);
+      const promoDay = d.promoDay && downloadImages > 0 ? d.promoDay : null;
+      const googleSubject = promoDay && authenticatedGoogleSubject(claims, client);
+      if (promoDay) {
+        if (!dayImagePromo || !googleSubject) fail("day_promo_ineligible", 403);
+        if (downloadImages !== items.length) fail("day_promo_download_only", 409);
+      } else {
+        assertBalances(items, f);
+        if (downloadImages > (f.downloadImages || 0) || downloads.length - downloadImages > (f.downloadVideos || 0)) fail("balance_required", 402);
+        if (downloads.length) {
+          const balance = privateMedia.balances(owner);
+          if (balance.sharedMonthly && downloads.length > Math.max(balance.images, balance.videos) + balance.standalone)
+            fail("balance_required", 402);
+        }
       }
       const status = downloads.length ? PRIVATE_DOWNLOAD_QUEUED
         : renderStoryOrders?.selects(owner, androidVersion, items) ? RENDER_STORY_QUEUED : "queued";
-      const id = crypto.randomUUID(), logo = profile.logo(owner);
+      const id = promoDay ? d.id : crypto.randomUUID(), logo = profile.logo(owner);
       // A confirmed assistant order must rejoin the existing authorized calendar path.
       // Never produce a paid manual-only order when that consent has not been enabled.
       const first = items.find(item => item.destination !== "download");
@@ -528,7 +560,17 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
           first.ticket = context.ticket;
         } catch (e) { if (e.code === "edit_calendar_consent_required") fail("calendar_required", 409); throw e; }
       }
-      fs.writeFileSync(path.join(folder(owner), id + "-logo.png"), logo, { flag: "wx", mode: 0o600 });
+      const logoFile = path.join(folder(owner), id + "-logo.png");
+      if (promoDay) {
+        const requestIds = items.map(item => item.requestId);
+        // Exact retries can recover a reservation made just before a server or storage interruption.
+        if (!requestIds.every(requestId => dayImagePromo.hasReservation(googleSubject, requestId, promoDay))) {
+          if (dayImagePromo.status(googleSubject).day !== promoDay) fail("day_promo_expired", 403);
+          dayImagePromo.reserve(googleSubject, requestIds);
+        }
+        for (const item of items) item.promoDay = promoDay;
+        if (!fs.existsSync(logoFile)) writeImmutable(logoFile, logo);
+      } else fs.writeFileSync(logoFile, logo, { flag: "wx", mode: 0o600 });
       const claimCopy = Object.fromEntries(["whatsapp", "sub", "company_id", "token_version", "iss", "aud", "jti"].map(k => [k, claims[k]]));
       s.campaigns.push({ id, draftId: d.id, draftVersion: d.version, confirmationHash, items, claims: claimCopy,
         ...(d.clientRequest !== undefined ? { clientRequest: d.clientRequest } : {}),
@@ -545,7 +587,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       const input = { owner, row, clientRequest: live.clientRequest,
         photos: sourceIds(row).map(id => fs.readFileSync(path.join(folder(owner), id + ".png"))),
         logo: fs.readFileSync(path.join(folder(owner), campaign.id + "-logo.png")) };
-      privateMedia.reserve(owner, [row]);
+      if (!row.promoDay) privateMedia.reserve(owner, [row]);
       const receipt = await privateMedia.submit(input);
       const next = load(owner), target = next.campaigns.find(c => c.id === campaign.id).items.find(i => i.id === row.id);
       target.state = "sent"; target.receipt = receipt; save(owner, next);
@@ -638,7 +680,11 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
           if (campaign.status !== "queued" && !cloud && !download) continue;
           const owner = campaign.claims?.whatsapp;
           if (typeof owner !== "string" || path.basename(folder(owner)) !== dir.name || busy.has(owner)) continue;
-          if (download) {
+          if (download && campaign.items[0]?.promoDay) {
+            if (!privateMedia?.canProduce("image") || dayPromoRunning) continue;
+            dayPromoRunning = true;
+            processCampaign(owner, campaign).catch(() => {}).finally(() => { dayPromoRunning = false; });
+          } else if (download) {
             if (!privateMedia?.canProduce("image") || privateRunning) continue;
             privateRunning = true;
             processCampaign(owner, campaign).catch(() => {}).finally(() => { privateRunning = false; });

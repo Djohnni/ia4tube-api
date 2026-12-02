@@ -14,6 +14,7 @@ const billing = require("../src/billing/billing.service");
 const plans = require("../src/billing/plans");
 const { createAssistantPrivateMedia } = require("../src/company-assistant/private-media");
 const { createPrivateMediaRunner } = require("../src/company-assistant/private-media-runner");
+const { privateResult, privateResultSet } = require("../src/company-assistant/private-results");
 
 const NOW = new Date("2099-01-18T12:00:00.000Z");
 const OWNER = "5511999999910";
@@ -27,13 +28,13 @@ function paid(plan = "i4_combo_10i_4v_v1") {
   return client;
 }
 
-function fixture(t, { client = paid(), fetchImpl, videoEnabled = true } = {}) {
+function fixture(t, { client = paid(), fetchImpl, videoEnabled = true, hasPromoReservation } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ia4tube-private-media-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   let data = { [OWNER]: client, [OTHER]: { ativo: true, sentinel: 7 } }, writes = 0;
   const init = () => createAssistantPrivateMedia({ root, apiKey: "stub", clock: () => NOW.getTime(),
     readClients: () => structuredClone(data), writeClients: value => { data = structuredClone(value); writes++; },
-    fetchImpl, videoEnabled });
+    fetchImpl, videoEnabled, hasPromoReservation });
   return { root, init, media: init(), get data() { return data; }, get writes() { return writes; } };
 }
 
@@ -127,6 +128,72 @@ test("uncertain provider attempt signals attention without reissuing or debiting
   await assert.rejects(f.init().submit(input), { code: "assistant_render_story_attempt_preserved" });
   assert.equal(calls, 1);
   assert.equal(f.writes, 1);
+});
+
+test("promotional Story image reuses only its verified owner/day reservation without a paid debit", async t => {
+  const input = await args("image"), day = "2099-01-18", source = await png(1024, 1536);
+  input.row.promoDay = day;
+  let calls = 0, checks = 0;
+  const f = fixture(t, {
+    hasPromoReservation: (owner, requestId, promoDay) => {
+      checks++;
+      return owner === OWNER && requestId === input.row.requestId && promoDay === day;
+    },
+    fetchImpl: async () => {
+      calls++;
+      return new Response(JSON.stringify({ data: [{ b64_json: source.toString("base64") }] }));
+    },
+  });
+  assert.throws(() => f.media.reserve(OWNER, [input.row]), { code: "assistant_private_media_invalid" });
+  assert.deepEqual(f.media.lookup(OWNER, input.row.requestId, day), { status: "waiting" });
+  assert.equal((await f.media.submit(input)).status, "ready");
+  assert.equal((await f.init().submit(input)).status, "ready");
+  assert.equal(calls, 1);
+  assert.equal(f.writes, 0);
+  assert.equal(f.media.balances(OWNER).images, 10);
+  assert.equal(f.media.lookup(OWNER, input.row.requestId, day).status, "ready");
+  assert.deepEqual(f.media.lookup(OWNER, input.row.requestId), { status: "missing" });
+  assert.deepEqual(f.media.lookup(OWNER, input.row.requestId, "2099-01-19"), { status: "missing" });
+  assert.deepEqual(f.media.lookup(OTHER, input.row.requestId, day), { status: "missing" });
+  assert(checks >= 3);
+});
+
+test("unverified promotion cannot use a paid receipt and uncertain provider work is never retried", async t => {
+  const paidInput = await args("image"), day = "2099-01-18";
+  paidInput.row.promoDay = day;
+  const f = fixture(t, { hasPromoReservation: () => false });
+  f.media.reserve(OWNER, [{ requestId: paidInput.row.requestId, kind: "image" }]);
+  assert.deepEqual(f.media.lookup(OWNER, paidInput.row.requestId, day), { status: "missing" });
+  await assert.rejects(f.media.submit(paidInput), { code: "assistant_private_media_unavailable" });
+  assert.equal(f.writes, 1);
+
+  const promoInput = await args("image");
+  promoInput.row.promoDay = day;
+  let calls = 0;
+  const uncertain = fixture(t, { hasPromoReservation: (owner, id, grantDay) =>
+    owner === OWNER && id === promoInput.row.requestId && grantDay === day,
+  fetchImpl: async () => { calls++; throw Error("interrupted response"); } });
+  await assert.rejects(uncertain.media.submit(promoInput), { code: "assistant_render_story_attempt_preserved" });
+  await assert.rejects(uncertain.init().submit(promoInput), { code: "assistant_render_story_attempt_preserved" });
+  assert.equal(calls, 1);
+  assert.equal(uncertain.writes, 0);
+  assert.deepEqual(uncertain.media.lookup(OWNER, promoInput.row.requestId, day), { status: "unavailable" });
+});
+
+test("promotional result reads carry the original day into list and download authorization", () => {
+  const requestId = randomUUID(), day = "2099-01-18";
+  const item = { requestId, kind: "image", destination: "download", promoDay: day, state: "sent" };
+  const campaign = { id: randomUUID(), createdAt: NOW.getTime(), status: "sent", items: [item] };
+  const seen = [];
+  const media = { lookup: (...args) => {
+    seen.push(args);
+    return args[2] === day ? { status: "ready", kind: "image", version: "digest", file: "fixture.png" } : { status: "missing" };
+  } };
+  const pedidoId = "edit_" + requestId.replaceAll("-", "");
+  const set = privateResultSet({ images: [], processing: [] }, media, OWNER, [campaign], NOW.getTime());
+  assert.deepEqual(set.images, [{ campaignId: campaign.id, pedidoId, version: "digest", privateDownload: true }]);
+  assert.equal(privateResult(media, OWNER, [campaign], pedidoId, "image").file, "fixture.png");
+  assert.deepEqual(seen, [[OWNER, requestId, day], [OWNER, requestId, day]]);
 });
 
 test("video worker resumes only the recorded claim and failure never requeues", async t => {

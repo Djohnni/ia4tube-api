@@ -10,6 +10,7 @@ const { buildWelcomeArtPrompt } = require("./welcome-art-prompt");
 const { createRenderStoryImage } = require("./render-story-image");
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const KINDS = new Set(["image", "video"]);
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
@@ -73,7 +74,7 @@ function writeRecord(file, value, conflict) {
 }
 
 function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, clock = Date.now,
-  videoEnabled = false, fetchImpl = globalThis.fetch }) {
+  videoEnabled = false, fetchImpl = globalThis.fetch, hasPromoReservation = () => false }) {
   const directory = path.resolve(root);
   const image = createRenderStoryImage({ root: path.join(directory, "provider"), apiKey, fetchImpl, privateStory: true });
   const canProduce = kind => kind === "image" ? Boolean(apiKey?.trim()) : kind === "video" && videoEnabled === true;
@@ -98,7 +99,8 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
 
   function reserve(owner, items) {
     if (!Array.isArray(items) || items.length < 1 || items.length > 4 ||
-        items.some(item => !UUID.test(item?.requestId || "") || !KINDS.has(item?.kind)) ||
+        items.some(item => !UUID.test(item?.requestId || "") || !KINDS.has(item?.kind) ||
+          Object.hasOwn(item, "promoDay")) ||
         new Set(items.map(item => item.requestId)).size !== items.length) fail("private_media_invalid", 400);
     const clients = readClients();
     const client = structuredClone(activeClient(clients, owner));
@@ -132,9 +134,13 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
     if (changed) { clients[owner] = client; writeClients(clients); }
   }
 
-  function reservation(owner, requestId) {
+  function reservation(owner, requestId, promoDay) {
     if (!UUID.test(requestId || "")) return null;
     const client = activeClient(readClients(), owner);
+    if (promoDay !== undefined) {
+      if (!DAY.test(promoDay) || hasPromoReservation(owner, requestId, promoDay, client) !== true) return null;
+      return { kind: "image", source: "promo", promoDay };
+    }
     const saved = client[RECEIPTS]?.[requestId];
     return KINDS.has(saved?.kind) ? saved : null;
   }
@@ -150,12 +156,14 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
     return data;
   }
 
-  function lookup(owner, requestId) {
+  function lookup(owner, requestId, promoDay) {
     try {
-      const saved = reservation(owner, requestId);
+      const saved = reservation(owner, requestId, promoDay);
       if (!saved) return { status: "missing" };
       const { kind } = saved;
-      if (!readJob(kind, requestId, owner)) return { status: "waiting" };
+      const job = readJob(kind, requestId, owner);
+      if (!job) return { status: "waiting" };
+      if ((job.promoDay ?? null) !== (promoDay ?? null)) return { status: "unavailable" };
       const ready = readJson(jobRecord(kind, requestId, "result"));
       if (ready) {
         const file = artifact(kind, requestId);
@@ -176,7 +184,7 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
 
   async function submit({ owner, row, clientRequest, photos, logo }) {
     const { requestId, kind } = row || {};
-    if (row?.destination !== "download" || reservation(owner, requestId)?.kind !== kind || !canProduce(kind))
+    if (row?.destination !== "download" || reservation(owner, requestId, row?.promoDay)?.kind !== kind || !canProduce(kind))
       fail("private_media_unavailable", 503);
     if (!Array.isArray(photos) || photos.length < 1 || photos.length > 4 ||
         [...photos, logo].some(value => !Buffer.isBuffer(value) || value.length < 10 ||
@@ -186,7 +194,8 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
     const prompt = buildWelcomeArtPrompt({ clientRequest, item: row, photoCount: photos.length }) +
       " Use composição vertical para Story, mantendo o texto fora das margens de cima e de baixo.";
     const assets = photos.map((photo, index) => ({ name: `foto-${index + 1}.png`, sha256: hash(photo) }));
-    const job = { owner, requestId, kind, prompt, photos: assets, logo: { name: "logo.png", sha256: hash(logo) },
+    const job = { owner, requestId, kind, ...(row.promoDay !== undefined ? { promoDay: row.promoDay } : {}),
+      prompt, photos: assets, logo: { name: "logo.png", sha256: hash(logo) },
       segment: row.segment || "", imageText: row.imageText || "", visualInstructions: row.visualInstructions || "",
       clientRequest: clientRequest || "", title: row.title || "", caption: row.caption || "" };
     const folder = jobDir(kind, requestId);
@@ -200,15 +209,15 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
       writeImmutable(path.join(folder, job.logo.name), logo);
       // Publish the immutable manifest last. A worker can never claim partial inputs.
       writeRecord(jobRecord(kind, requestId, "job"), job);
-      return { requestId, pedidoId, kind, status: lookup(owner, requestId).status === "ready" ? "ready" : "waiting" };
+      return { requestId, pedidoId, kind, status: lookup(owner, requestId, row.promoDay).status === "ready" ? "ready" : "waiting" };
     }
     writeRecord(jobRecord(kind, requestId, "job"), job);
-    if (lookup(owner, requestId).status === "ready") return { requestId, pedidoId, kind, status: "ready" };
+    if (lookup(owner, requestId, row.promoDay).status === "ready") return { requestId, pedidoId, kind, status: "ready" };
     try {
       const result = await image.produce({ requestId, photos, logo, prompt });
       return finalResult(kind, requestId, readFile(result, MAX_IMAGE_BYTES));
     } catch (error) {
-      if (lookup(owner, requestId).status !== "ready")
+      if (lookup(owner, requestId, row.promoDay).status !== "ready")
         writeRecord(jobRecord(kind, requestId, "attention"), { state: "unavailable" });
       throw error;
     }
@@ -278,4 +287,4 @@ function createAssistantPrivateMedia({ root, apiKey, readClients, writeClients, 
     videoInput, completeVideo, markVideoAttention });
 }
 
-module.exports = { createAssistantPrivateMedia };
+module.exports = { createAssistantPrivateMedia, writeImmutable };

@@ -9,7 +9,7 @@ function privateResult(media, owner, campaigns, pedidoId, kind) {
   const item = campaigns.flatMap(campaign => campaign.items).find(value => value.destination === "download" &&
     value.kind === kind && pedidoIdFor(value) === pedidoId);
   if (!item) return null;
-  const result = media.lookup(owner, item.requestId);
+  const result = media.lookup(owner, item.requestId, item.promoDay);
   return result.status === "ready" && result.kind === kind ? result : null;
 }
 
@@ -24,7 +24,7 @@ function privateResultSet(legacy, media, owner, campaigns, now) {
     const recent = Number.isFinite(campaign.createdAt) && campaign.createdAt >= now - WAITING_AGE_MS;
     let waiting = false;
     for (const item of downloads) {
-      const result = media.lookup(owner, item.requestId);
+      const result = media.lookup(owner, item.requestId, item.promoDay);
       if (result.status === "ready" && result.kind === item.kind) {
         const row = { campaignId: campaign.id, pedidoId: pedidoIdFor(item), version: result.version };
         if (item.kind === "image") images.push({ ...row, privateDownload: true });
