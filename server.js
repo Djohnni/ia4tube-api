@@ -4225,6 +4225,14 @@ const renderStoryOrders = process.env.RENDER === "true" && process.env.IA4TUBE_R
     apiKey: process.env.OPENAI_API_KEY, ordersDir: PEDIDOS_DIR, calendar: editCalendarService,
     readClient: owner => readClientes()[owner], modelId: assistantEditModels.image
   }) : null;
+const assistantPrivateDownloadsEnabled = process.env.IA4TUBE_ASSISTANT_PRIVATE_DOWNLOADS === "true";
+const assistantPrivateMedia = process.env.RENDER === "true"
+  ? require("./src/company-assistant/private-media").createAssistantPrivateMedia({
+    root: path.join(DATA_DIR, "private", "assistant_downloads"),
+    apiKey: assistantPrivateDownloadsEnabled ? process.env.OPENAI_API_KEY : undefined,
+    readClients: readClientes, writeClients: value => atomicWriteJson(CLIENTES_FILE, value),
+    videoEnabled: assistantPrivateDownloadsEnabled && process.env.IA4TUBE_ASSISTANT_PRIVATE_VIDEO === "true"
+  }) : null;
 const companyAssistant = createAssistantService({
   root: ASSISTANT_DIR,
   welcomeArtRoot: promoRollout.startWelcomeArt ? path.join(DATA_DIR, "private", "company_welcome_art") : null,
@@ -4237,6 +4245,7 @@ const companyAssistant = createAssistantService({
   profile: require("./src/company-profile/service").createCompanyProfileService({ baseDir: path.join(DATA_DIR, "company_profiles") }),
   calendar: editCalendarService,
   renderStoryOrders,
+  privateMedia: assistantPrivateMedia,
   resultResolver: require("./src/company-assistant/results").createAssistantResultResolver({
     ordersDir: PEDIDOS_DIR,
     canDownload: (client, pedido) => !downloadBloqueadoPorCadastro(client) && !isAdminFreeArtOrderHidden(pedido)
@@ -4247,6 +4256,11 @@ const companyAssistant = createAssistantService({
 app.use("/empresa/assistente", require("./src/company-assistant/router").createAssistantRouter({
   authenticate: productionSession.authenticate, service: companyAssistant
 }));
+if (assistantPrivateMedia) {
+  app.use("/bot/empresa/assistente/downloads/videos", require("./src/company-assistant/private-media-runner").createPrivateMediaRunner({
+    authenticate: botRunnerAuth, isAdmin: req => req.user?.bot_runner === true && isBotAdmin(req), media: assistantPrivateMedia
+  }));
+}
 companyAssistant.start();
 
 app.post(

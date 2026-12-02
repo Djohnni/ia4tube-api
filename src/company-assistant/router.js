@@ -12,7 +12,15 @@ function createAssistantRouter({ authenticate, service }) {
   router.get("/resultados/:pedidoId/miniatura", call(req => service.resultThumbnail(req.user,
     req.get("X-IA4tube-Android-Version"), req.params.pedidoId),
     (res, image) => res.set("X-Content-Type-Options", "nosniff").type("jpeg").send(image)));
-  router.post("/messages", call(req => service.message(req.user, req.body)));
+  for (const [route, kind, mime, suffix] of [["imagem", "image", "image/png", "png"], ["video", "video", "video/mp4", "mp4"]]) {
+    router.get(`/resultados/:pedidoId/${route}`, call(req => service.resultDownload(req.user,
+      req.get("X-IA4tube-Android-Version"), req.params.pedidoId, kind), (res, file) => {
+      res.set("X-Content-Type-Options", "nosniff").attachment(`iA4tube-${route}.${suffix}`).type(mime).sendFile(file, {
+        cacheControl: false, dotfiles: "deny"
+      }, error => { if (error) { if (res.headersSent) res.destroy(); else res.status(404).end(); } });
+    }));
+  }
+  router.post("/messages", call(req => service.message(req.user, req.body, { androidVersion: req.get("X-IA4tube-Android-Version") })));
   router.post("/confirm", call(req => service.confirm(req.user, req.body, {
     androidVersion: req.get("X-IA4tube-Android-Version")
   })));

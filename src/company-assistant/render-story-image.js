@@ -127,6 +127,18 @@ async function createMaster(bytes) {
   return master;
 }
 
+async function createPrivateStory(bytes) {
+  const width = 1080, height = 1920;
+  const contentHeight = SOURCE_HEIGHT * width / SOURCE_WIDTH;
+  const edge = (height - contentHeight) / 2;
+  const source = await pngDecoder(bytes, SOURCE_WIDTH, SOURCE_HEIGHT);
+  const resized = await source.removeAlpha().toColourspace("srgb")
+    .resize(width, contentHeight, { fit: "fill", kernel: "lanczos3" }).png().toBuffer();
+  const story = await sharp(resized).extend({ top: edge, bottom: edge, extendWith: "copy" }).png().toBuffer();
+  await pngDecoder(story, width, height);
+  return story;
+}
+
 async function readResponse(response) {
   const length = Number(response.headers.get("content-length"));
   if (!response.ok || !response.body || length > MAX_RESPONSE) {
@@ -154,7 +166,7 @@ async function readResponse(response) {
   return bytes;
 }
 
-function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch }) {
+function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch, privateStory = false }) {
   const directory = path.resolve(root);
 
   async function produce({ requestId, photos, logo, prompt } = {}) {
@@ -177,7 +189,7 @@ function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch }) 
     } catch { fail("input_invalid"); }
 
     const intent = { revision: 1, id, inputDigests: inputs, normalizedDigests: normalized.map(hash),
-      promptDigest: hash(prompt), settings: SETTINGS };
+      promptDigest: hash(prompt), settings: SETTINGS, ...(privateStory ? { output: "story-1080-1920-v1" } : {}) };
     const inputHash = hash(JSON.stringify(intent));
     const folder = path.join(directory, id);
     const journal = path.join(folder, "request.json");
@@ -219,7 +231,7 @@ function createRenderStoryImage({ root, apiKey, fetchImpl = globalThis.fetch }) 
       const raw = recorded.subarray(RECEIPT_HEADER_BYTES);
       const expectedHeader = Buffer.from(`${inputHash}\n${hash(raw)}\n`);
       if (!recorded.subarray(0, RECEIPT_HEADER_BYTES).equals(expectedHeader)) fail("output_invalid");
-      const master = await createMaster(raw);
+      const master = await (privateStory ? createPrivateStory(raw) : createMaster(raw));
       saveImmutable(destination, master);
       return destination;
     } catch { fail("output_preserved"); }

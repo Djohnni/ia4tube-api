@@ -14,7 +14,8 @@ async function fixture(t, options={}) {
   const contextCalls=[],submissions=[],providerCalls=[],captionCalls=[];let output={reply:"Envie uma foto para preparar seu mês.",photoDescriptions:[],items:[]};
   const service=createAssistantService({root,clock:()=>NOW,apiKey:"fake-test-key",dispatchSpacingMs:0,
     readClient:o=>o===OWNER?client:null, profile:{get:()=>({profile:{has_logo:true,...options.profile}}),logo:()=>png},
-    observeConnection:async()=>({state:"connected",health:"healthy"}),
+    observeConnection:async()=>({state:options.disconnected ? "disconnected" : "connected",health:"healthy"}),
+    privateMedia:options.privateMedia,resultResolver:options.resultResolver,
     calendar:{...(options.trialCount===undefined?{}:{assistantTrialRemaining:async()=>options.trialCount}),availability:async()=>({availability:{canImage:true,canVideo:true}}),createContext:async(c,v)=>{
       contextCalls.push(v);return {ticket:v.requestId+"."+"T".repeat(43)};
     },generateImageCaption:async(input,file)=>{
@@ -83,6 +84,76 @@ test("photo instruction becomes a reviewable draft without creating an order",as
   assert.equal(f.providerCalls[0].body.input[0].content.filter(c=>c.type==="input_image").length,1);
   assert.equal(f.submissions.length,0);assert.equal(f.contextCalls.length,0);
   const id=s.messages.find(m=>m.role==="assistant").id;assert.deepEqual(f.service.report(claims(),{messageId:id}),{ok:true});
+});
+
+for (const kind of ["image", "video"]) test(`127: ${kind} can be requested privately without Instagram, a date or a calendar order`, async t => {
+  const reserved=new Set(),produced=[];
+  let enabled=true;
+  const media={canProduce:()=>enabled,balances:()=>({sharedMonthly:false}),reserve:(owner,[item])=>{
+    assert.equal(owner,OWNER);reserved.add(item.requestId);
+  },submit:async input=>{
+    assert.equal(input.row.ticket,undefined);assert(reserved.has(input.row.requestId));produced.push(input);
+    return {requestId:input.row.requestId,kind,status:"ready"};
+  },lookup:(_owner,requestId)=>produced.some(x=>x.row.requestId===requestId)
+    ? {status:"ready",kind,file:"private-fixture",version:"private-v1"} : {status:"missing"}};
+  const f=await fixture(t,{disconnected:true,privateMedia:media,resultResolver:()=>({status:"missing"})});
+  const photoId=uuid();await f.service.upload(claims(),photoId,f.png,"foto.png");f.setOutput(proposal(photoId,kind));
+  const snapshot=await f.service.message(claims(),{requestId:uuid(),message:"Prepare para baixar",photoIds:[photoId]},{androidVersion:"127"});
+  assert.equal(snapshot.capabilities.privateDownloads,true);
+  assert.equal(snapshot.connected,false);
+  assert.equal(snapshot.messages.at(-1).text,"Preparei sua arte. Toque em Continuar para criar.");
+  const body=confirmation(snapshot);
+  body.items=[{id:body.items[0].id,kind,destination:"download"}];
+  await assert.rejects(f.service.confirm(claims(),body,{androidVersion:"126"}),{code:"assistant_instagram_required"});
+  assert.equal(reserved.size,0);
+  await assert.rejects(f.service.confirm(claims(),{...body,items:[{...body.items[0],date:"2099-01-17"}]},{androidVersion:"127"}),{code:"assistant_input_invalid"});
+  const receipt=await f.service.confirm(claims(),body,{androidVersion:"127"});
+  await tick();await f.service.processPending();await tick();
+  assert.equal((await f.service.confirm(claims(),body,{androidVersion:"127"})).campaignId,receipt.campaignId);
+  assert.equal(produced.length,1);assert.equal(reserved.size,1);
+  assert.equal(f.contextCalls.length,0);assert.equal(f.captionCalls.length,0);assert.equal(f.submissions.length,0);
+  const result=f.service.resultImages(claims(),"127");
+  const item=(kind==="image"?result.images:result.videos)[0];
+  assert.equal(item.campaignId,receipt.campaignId);
+  assert.equal(f.service.resultDownload(claims(),"127",item.pedidoId,kind),"private-fixture");
+  assert.throws(()=>f.service.resultDownload(claims(),"126",item.pedidoId,kind),{code:"assistant_result_unavailable"});
+  assert.throws(()=>f.service.resultDownload({...claims(),company_id:"another"},"127",item.pedidoId,kind),{code:"assistant_session_required"});
+  enabled=false;
+  const disabled=await f.service.state(claims(),{androidVersion:"127"});
+  assert.equal(disabled.capabilities.privateDownloads,undefined);
+  assert.equal(disabled.campaigns[0].downloadCount,1);
+  assert.equal(f.service.resultDownload(claims(),"127",item.pedidoId,kind),"private-fixture");
+});
+
+test("127: intentionally choosing Instagram still uses the legacy Feed reservation and delivery", async t => {
+  const never=()=>assert.fail("the private renderer must not run for a scheduled Feed item");
+  const f=await fixture(t,{privateMedia:{canProduce:()=>true,reserve:never,submit:never,lookup:never}});
+  const snapshot=await draft(f);
+  const body=confirmation(snapshot);body.items[0].destination="feed";
+  await f.service.confirm(claims(),body,{androidVersion:"127"});await tick();
+  assert.equal(f.contextCalls.length,1);assert.equal(f.contextCalls[0].destination,"feed");
+  assert.equal(f.submissions.length,1);
+});
+
+test("127: a mixed batch schedules only the photo explicitly marked for Instagram", async t => {
+  const privateItems=[];
+  const media={canProduce:()=>true,balances:()=>({sharedMonthly:false}),reserve:()=>{},
+    submit:async input=>{privateItems.push(input.row);return {requestId:input.row.requestId,kind:"image",status:"ready"};}};
+  const f=await fixture(t,{privateMedia:media});
+  const photos=[uuid(),uuid()];
+  for (const photo of photos) await f.service.upload(claims(),photo,f.png,"foto.png");
+  f.setOutput({...proposal(photos[0]),items:photos.map(photo=>proposal(photo).items[0])});
+  const snapshot=await f.service.message(claims(),{requestId:uuid(),message:"Prepare as duas fotos",photoIds:photos},{androidVersion:"127"});
+  const body=confirmation(snapshot);
+  body.items[0]={id:body.items[0].id,destination:"download"};
+  body.items[1].destination="feed";
+  const receipt=await f.service.confirm(claims(),body,{androidVersion:"127"});
+  await tick();await f.service.processPending();await tick();
+  assert.equal(privateItems.length,1);assert.equal(privateItems[0].photoId,photos[0]);
+  assert.equal(f.contextCalls.length,1);assert.equal(f.contextCalls[0].destination,"feed");
+  assert.equal(f.submissions.length,1);
+  const status=await f.service.state(claims(),{androidVersion:"127"});
+  assert.deepEqual(status.campaigns.find(c=>c.id===receipt.campaignId)?.downloadCount,1);
 });
 
 for(const kind of ["image","video"])test(`${kind}: a confirmed order cannot supply creative inputs to the next order; company profile remains`,async t=>{

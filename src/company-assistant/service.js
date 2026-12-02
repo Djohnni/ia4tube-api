@@ -17,10 +17,13 @@ const { createWelcomeArt } = require("./welcome-art");
 const { buildWelcomeArtPrompt } = require("./welcome-art-prompt");
 const { QUEUED: RENDER_STORY_QUEUED } = require("./render-story-orders");
 const { createAssistantResults } = require("./results");
+const { privateResultSet, privateResult } = require("./private-results");
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const RECEIVER = "https://marcagrande-pedidos-wshgj6ugza-uc.a.run.app/orders";
 const MODELS = { image: "73f8a30b-6cb5-4f82-9e11-6e325941f590", video: "d0591ca4-1c6a-470a-9f78-57ba4d266b8c" };
 const MODEL = "gpt-6-luna";
+const PRIVATE_DOWNLOAD_VERSION = "127";
+const PRIVATE_DOWNLOAD_QUEUED = "private_download_queued";
 const CAPABILITIES = Object.freeze({ imageFromPhoto: true, videoFromPhoto: true, videoSeconds: 10, combinePhotosOnRequest: true, maxCombinedPhotos: 4,
   uploadedFileTypes: ["image/jpeg", "image/png", "image/webp"], uploadVideo: false,
   videoMotion: "leve, preservando cenário e letreiros", videoMusic: true, voiceNarration: false,
@@ -70,9 +73,11 @@ const INSTRUCTIONS = "Você é o assistente da iA4tube para preparar publicaçõ
   "Descreva brevemente as novas fotos em photoDescriptions, de forma visual e neutra, sem nomes comerciais ou preços; não repita a descrição das já descritas. Não ofereça tarefas fora de divulgação empresarial e do uso do app. A marca é exatamente iA4tube. ";
 
 // Bound the displayed reply without another provider call or touching captions/draft data.
-function conciseReply(value, itemCount = 0) {
+function conciseReply(value, itemCount = 0, privateDownloads = false) {
   const raw = text(value, 4000).replace(/\s+/g, " ");
   if (!raw) fail("provider_unavailable", 503);
+  if (itemCount && privateDownloads) return itemCount === 1 ? "Preparei sua arte. Toque em Continuar para criar."
+    : `Preparei ${itemCount} artes. Toque em Continuar para criar.`;
   if (itemCount) return itemCount === 1 ? "Preparei sua publicação. Toque em Continuar para escolher dia e hora."
     : `Preparei ${itemCount} publicações. Toque em Continuar para escolher as datas.`;
   if (/(?:envie|mande|enviar|preciso\s+(?:do|de um))\s+(?:(?:um|o|seu|do|arquivo|de)\s+){0,3}vídeo\b/i.test(raw))
@@ -90,10 +95,11 @@ function conciseReply(value, itemCount = 0) {
 function createAssistantService({ root, readClient, profile, calendar, observeConnection, apiKey, fetchImpl = globalThis.fetch,
   clock = Date.now, enabled = true, submitFetch = globalThis.fetch, dispatchSpacingMs = 4500, listReferralPartners = () => [],
   welcomeArtRoot = null, welcomeArtFetch = globalThis.fetch, welcomeArtFor = () => false, enrollWelcomeArtFor = () => {},
-  storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null, resultResolver = null }) {
+  storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null, resultResolver = null, privateMedia = null }) {
   const busy = new Set(), rates = new Map();
-  let stopped = false, timer = null, running = false, renderStoryRunning = false;
-  const publicStatus = value => value === RENDER_STORY_QUEUED ? "queued" : value;
+  let stopped = false, timer = null, running = false, renderStoryRunning = false, privateRunning = false;
+  const privateDownloadsFor = version => version === PRIVATE_DOWNLOAD_VERSION && privateMedia?.canProduce("image") === true;
+  const publicStatus = value => [RENDER_STORY_QUEUED, PRIVATE_DOWNLOAD_QUEUED].includes(value) ? "queued" : value;
   const results = resultResolver && createAssistantResults({ resolveImage: resultResolver, clock });
   const referrals = createReferralStore(root, listReferralPartners);
   const welcomeArt = welcomeArtRoot && createWelcomeArt({
@@ -126,7 +132,9 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       paid, plan: accountPlan(c, paid), messages: paid ? 120 : 20, budgetUsd: paid ? 3 / 5.5 : .5 / 5.5,
       period: paid ? (q.grantRef?.cycleStart || new Date(clock()).toISOString().slice(0, 7)) : "trial" };
   }
-  async function facts(claims) {
+  const downloadLimits = limits => ({ privateDownloads: true, downloadImages: limits.images,
+    downloadVideos: privateMedia.canProduce("video") ? limits.videos : 0 });
+  async function facts(claims, privateDownloads = false) {
     const owner = account(claims), l = limits(owner);
     let connected = false; try { const c = await observeConnection(claims); connected = c?.state === "connected" && c?.health === "healthy"; } catch {}
     const availability = await calendar.availability(claims);
@@ -135,6 +143,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     const imageCount = l.images + trial + l.storyImages;
     let p = { profile: {} }; try { p = profile.get(owner); } catch {}
     return { ...l, images: imageCount, trialImages: trial, connected, hasLogo: p.profile?.has_logo === true, profile: p.profile || {},
+      ...(privateDownloads ? downloadLimits(l) : {}),
       storyPackage: storyPackageFor(owner), ...(welcomeArt && welcomeArtFor(owner) ? { preview: welcomeArt.state(ownerHash(owner)) } : {}) };
   }
   function counters(s, l) { return s.counters[l.period] ||= { messages: 0, usd: 0 }; }
@@ -151,9 +160,11 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     messages, photos: s.photos.slice(-40).map(({ id, name }) => ({ id, name })), draft: s.draft || null,
     campaigns: campaignWindow(s, messages).map(({ campaign: c, afterMessageId }) => ({
       id: c.id, status: publicStatus(c.status), sent: c.items.filter(i => i.state === "sent").length, total: c.items.length,
-      afterMessageId, error: c.error || null
+      afterMessageId, error: c.error || null,
+      ...(c.items.some(item => item.destination === "download") ? { downloadCount: c.items.filter(i => i.destination === "download").length } : {})
     })),
-    capabilities: CAPABILITIES, ...(f.preview ? { preview: f.preview } : {}),
+    capabilities: f.privateDownloads ? { ...CAPABILITIES, privateDownloads: true } : CAPABILITIES,
+    ...(f.privateDownloads ? { downloadImages: f.downloadImages, downloadVideos: f.downloadVideos } : {}), ...(f.preview ? { preview: f.preview } : {}),
     images: f.images, storyImages: f.storyImages, videos: f.videos, connected: f.connected, hasLogo: f.hasLogo, businessType: f.profile?.ramo || "", messageLimit: f.messages,
     messagesUsed: c.messages, budgetReached: c.usd + .01 > f.budgetUsd }; }
   function referralFor(client, owner, start = false) {
@@ -171,12 +182,12 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     const { owner, client } = session(claims);
     try { enrollWelcomeArtFor(owner, androidVersion); }
     catch { /* Failure to register the promotion must not interrupt the chat. */ }
-    const f = await facts(claims);
+    const f = await facts(claims, privateDownloadsFor(androidVersion));
     const s = load(owner);
     return wire(s, f, referralFor(client, owner, beforeFirstConversation(s)));
   }
   function resultWindow(claims, androidVersion) {
-    if (!["125", "126"].includes(androidVersion) || !results) fail("results_unavailable", 404);
+    if (!["125", "126", PRIVATE_DOWNLOAD_VERSION].includes(androidVersion) || !results) fail("results_unavailable", 404);
     const { owner, client } = session(claims), s = load(owner);
     const messages = visibleMessages(s, referralFor(client, owner));
     const ids = new Set(messages.map(message => message.id));
@@ -188,11 +199,24 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   }
   function resultImages(claims, androidVersion) {
     const { owner, client, campaigns } = resultWindow(claims, androidVersion);
-    return results.list(owner, client, campaigns, { includeProcessing: androidVersion === "126" });
+    const legacy = results.list(owner, client, campaigns.map(campaign => ({ ...campaign,
+      items: campaign.items.filter(item => item.destination !== "download") })), { includeProcessing: androidVersion !== "125" });
+    return androidVersion === PRIVATE_DOWNLOAD_VERSION && privateMedia ? privateResultSet(legacy, privateMedia, owner, campaigns, clock()) : legacy;
   }
   function resultThumbnail(claims, androidVersion, pedidoId) {
     const { owner, client, campaigns } = resultWindow(claims, androidVersion);
+    if (androidVersion === PRIVATE_DOWNLOAD_VERSION && privateMedia) {
+      const result = privateResult(privateMedia, owner, campaigns, pedidoId, "image");
+      if (result) return sharp(result.file, { limitInputPixels: 12_000_000, failOn: "error" })
+        .resize(420, 600, { fit: "inside", withoutEnlargement: true }).flatten({ background: "#ffffff" }).jpeg({ quality: 82 }).toBuffer();
+    }
     return results.thumbnail(owner, client, campaigns, pedidoId);
+  }
+  function resultDownload(claims, androidVersion, pedidoId, kind) {
+    const { owner, campaigns } = resultWindow(claims, androidVersion);
+    const result = androidVersion === PRIVATE_DOWNLOAD_VERSION && privateMedia && privateResult(privateMedia, owner, campaigns, pedidoId, kind);
+    if (!result) fail("result_unavailable", 404);
+    return result.file;
   }
   async function upload(claims, id, bytes, name) {
     const owner = account(claims); if (!UUID.test(id) || !Buffer.isBuffer(bytes) || !bytes.length || bytes.length > 5 * 1024 * 1024) fail("photo_invalid", 400);
@@ -298,7 +322,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     s.reports ||= []; if (!s.reports.some(r => r.messageId === input.messageId)) { s.reports.push({ messageId: input.messageId, at: clock() }); save(owner, s); }
     return { ok: true };
   }
-  async function message(claims, input) {
+  async function message(claims, input, { androidVersion } = {}) {
     const { owner, client } = session(claims); fields(input, ["requestId", "message", "photoIds", "previewEnabled"]);
     if (input.previewEnabled !== undefined && typeof input.previewEnabled !== "boolean") fail("input_invalid", 400);
     if (!UUID.test(input.requestId) || !Array.isArray(input.photoIds) || input.photoIds.length > 4 || new Set(input.photoIds).size !== input.photoIds.length) fail("input_invalid", 400);
@@ -312,17 +336,17 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       if (prior || priorReferral) {
         if ((prior?.fingerprint || priorReferral) !== fingerprint) fail("request_conflict");
         if (prior && prior.state !== "completed") fail("attempt_preserved");
-        return wire(s, await facts(claims), referral);
+        return wire(s, await facts(claims, privateDownloadsFor(androidVersion)), referral);
       }
       if (input.photoIds.some(id => !s.photos.some(p => p.id === id))) fail("photo_not_found", 404);
       if (beforeFirstConversation(s) && !input.photoIds.length &&
           referrals.reply(ownerHash(owner), referral, { message: msg, requestId: input.requestId, fingerprint, at: clock() })) {
-        return wire(s, await facts(claims), referral);
+        return wire(s, await facts(claims, privateDownloadsFor(androidVersion)), referral);
       }
       const restart = isNewArtCommand(msg);
       if (restart || s.draft?.items?.length) {
         // Obtain the ordinary read-only view before writing the command receipt.
-        const f = await facts(claims);
+        const f = await facts(claims, privateDownloadsFor(androidVersion));
         let reply = PENDING_NOTICE;
         if (restart) {
           const cleared = clearUnsentPreparation(s, input.requestId, clock());
@@ -339,7 +363,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       if (!apiKey) fail("provider_unavailable", 503);
       const t = rates.get(owner) || []; const recent = t.filter(at => at > clock() - 60000);
       if (recent.length >= 6) fail("rate_limit", 429); rates.set(owner, [...recent, clock()]);
-      const f = await facts(claims), c = counters(s, f);
+      const f = await facts(claims, privateDownloadsFor(androidVersion)), c = counters(s, f);
       if (c.messages >= f.messages || c.usd + .01 > f.budgetUsd) fail("conversation_limit", 429);
       const helpOnly = !input.photoIds.length && isHelpQuestion(msg);
       const questionContext = { topic: s.assistanceTopic || "", pendingDraft: !!s.draft };
@@ -357,7 +381,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       let preferredPhotoIds = input.photoIds.length ? input.photoIds : creativeContext.lastPhotoIds.length ? creativeContext.lastPhotoIds : s.draft?.items?.flatMap(sourceIds) || [];
       let photoComposition = compositionContext(msg, input.photoIds, preferredPhotoIds, s.draft);
       const onlyPreview = input.previewEnabled === true && !helpOnly && f.preview?.status === "available" &&
-        (!f.connected || (f.images === 0 && f.videos === 0));
+        (!f.connected && !(f.downloadImages || f.downloadVideos) || (f.images === 0 && f.videos === 0));
       const creation = onlyPreview ? { ...f, images: 1, storyImages: 0, videos: 0, standalone: 0 } : f;
       if (onlyPreview && photoComposition.mode === "separate") {
         preferredPhotoIds = preferredPhotoIds.slice(0, 1);
@@ -368,7 +392,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         nowUtc: new Date(clock()).toISOString(), timezone: "America/Sao_Paulo",
         images: creation.images, storyImages: creation.storyImages, videos: creation.videos, connected: f.connected,
         downloadablePreview: onlyPreview, previewStatus: f.preview?.status || null, hasLogo: f.hasLogo, profile: f.profile,
-        capabilities: CAPABILITIES, requestMode: helpOnly ? "app_help" : "creation_or_conversation",
+        capabilities: f.privateDownloads ? { ...CAPABILITIES, privateDownloads: true } : CAPABILITIES, requestMode: helpOnly ? "app_help" : "creation_or_conversation",
         conversationTopic: s.assistanceTopic || null, currentCatalog: currentCatalog(), plan: f.plan, trialImages: f.trialImages,
         recentOrders: s.campaigns.slice(-3).map(c => ({ status: publicStatus(c.status), received: c.items.filter(i => i.state === "sent").length, total: c.items.length })),
         preferredPhotoIds, photoComposition,
@@ -390,7 +414,8 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         const response = await fetchImpl("https://api.openai.com/v1/responses", { method: "POST", redirect: "error", signal: AbortSignal.timeout(90000),
           headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
           body: JSON.stringify({ model: MODEL, store: false, reasoning: { effort: "none" }, max_output_tokens: 6000,
-            instructions: INSTRUCTIONS + helpGuide(f.storyPackage) + (onlyPreview ? " O cliente pode criar uma imagem gratuita para baixar. Prepare no máximo uma imagem. Se pedir vídeo, diga que a primeira arte grátis é uma imagem. A arte exige a logo da empresa. Com hasLogo falso, oriente tocar em Adicionar logo depois de preparar o pedido; com logo, oriente tocar em Criar arte grátis. A arte grátis para baixar não exige Instagram, data ou horário." : ""),
+            instructions: INSTRUCTIONS + helpGuide(f.storyPackage) + (f.privateDownloads ? " Neste app, a arte fica no chat para baixar por padrão. Data, hora e destino de publicação só aparecem ao tocar no ícone do Instagram da respectiva foto. Não peça conexão do Instagram para baixar." : "") +
+              (onlyPreview ? " O cliente pode criar uma imagem gratuita para baixar. Prepare no máximo uma imagem. Se pedir vídeo, diga que a primeira arte grátis é uma imagem. A arte exige a logo da empresa. Com hasLogo falso, oriente tocar em Adicionar logo depois de preparar o pedido; com logo, oriente tocar em Criar arte grátis. A arte grátis para baixar não exige Instagram, data ou horário." : ""),
             input: [{ role: "user", content }], text: { format: { type: "json_schema", name: "company_assistant", strict: true, schema: outputSchema } } }) });
         const data = await response.json(); if (!response.ok || data.status && data.status !== "completed") fail("provider_unavailable", 503);
         const raw = (data.output || []).flatMap(v => v.content || []).filter(v => v.type === "output_text").map(v => v.text).join("");
@@ -398,7 +423,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
           helpOnly ? { mode: "separate", photoIds: [] } : photoComposition);
         const reply = onlyPreview && items.length ? (f.hasLogo ? "Sua arte está preparada. Toque em Criar arte grátis." :
           "Sua arte está preparada. Toque em Adicionar logo para criar.") :
-          conciseReply(helpOnly && out.items?.length ? "Me diga qual tela ou mensagem aparece para eu orientar o próximo passo." : out.reply, items.length);
+          conciseReply(helpOnly && out.items?.length ? "Me diga qual tela ou mensagem aparece para eu orientar o próximo passo." : out.reply, items.length, f.privateDownloads);
         if (!reply) fail("provider_unavailable", 503);
         s = load(owner);
         const liveContext = ensureCreativeContext(s);
@@ -429,28 +454,52 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       const confirmationHash = hash(JSON.stringify(input));
       if (previous) { if (previous.confirmationHash !== confirmationHash) fail("request_conflict"); return { ok: true, campaignId: previous.id, status: publicStatus(previous.status) }; }
       const d = s.draft; if (!d || d.id !== input.draftId || d.version !== input.version || !Array.isArray(input.items) || input.items.length !== d.items.length) fail("draft_changed");
-      const f = await facts(claims); if (!f.hasLogo) fail("logo_required", 422);
-      if (!f.connected) fail("instagram_required", 422);
+      const canDownload = privateDownloadsFor(androidVersion);
+      let f;
+      if (canDownload && input.items.every(item => item?.destination === "download")) {
+        const available = limits(owner);
+        f = { ...available, ...downloadLimits(available), hasLogo: profile.get(owner)?.profile?.has_logo === true };
+      } else f = await facts(claims, canDownload);
+      if (!f.hasLogo) fail("logo_required", 422);
+      if (!canDownload && !f.connected) fail("instagram_required", 422);
       const items = d.items.map((item, n) => {
         const v = input.items[n]; fields(v, ["id", "date", "time", "destination", "kind", "imageText"]);
-        if (v.id !== item.id || !["feed", "story", "both"].includes(v.destination)) fail("draft_changed");
+        if (v.id !== item.id) fail("draft_changed");
         const kind = v.kind === undefined ? item.kind : v.kind;
         if (!["image", "video"].includes(kind)) fail("draft_changed");
-        const at = dateTime(v.date, v.time); if (at <= clock() || at > clock() + 179 * 864e5) fail("schedule_invalid", 400);
         const imageText = v.imageText === undefined ? item.imageText : text(v.imageText, 300);
+        if (v.destination === "download") {
+          if (!canDownload || !privateMedia.canProduce(kind)) fail("private_download_unavailable", 503);
+          if (v.date || v.time) fail("input_invalid", 400);
+          return { ...item, kind, imageText, date: null, time: null, destination: "download", state: "pending" };
+        }
+        if (!["feed", "story", "both"].includes(v.destination)) fail("draft_changed");
+        if (!f.connected) fail("instagram_required", 422);
+        const at = dateTime(v.date, v.time); if (at <= clock() || at > clock() + 179 * 864e5) fail("schedule_invalid", 400);
         return { ...item, kind, imageText, date: v.date, time: v.time, destination: v.destination, state: "pending" };
       });
       assertBalances(items, f);
-      const status = renderStoryOrders?.selects(owner, androidVersion, items) ? RENDER_STORY_QUEUED : "queued";
+      const downloads = items.filter(item => item.destination === "download");
+      const downloadImages = downloads.filter(item => item.kind === "image").length;
+      if (downloadImages > (f.downloadImages || 0) || downloads.length - downloadImages > (f.downloadVideos || 0)) fail("balance_required", 402);
+      if (downloads.length) {
+        const balance = privateMedia.balances(owner);
+        if (balance.sharedMonthly && downloads.length > Math.max(balance.images, balance.videos) + balance.standalone)
+          fail("balance_required", 402);
+      }
+      const status = downloads.length ? PRIVATE_DOWNLOAD_QUEUED
+        : renderStoryOrders?.selects(owner, androidVersion, items) ? RENDER_STORY_QUEUED : "queued";
       const id = crypto.randomUUID(), logo = profile.logo(owner);
       // A confirmed assistant order must rejoin the existing authorized calendar path.
       // Never produce a paid manual-only order when that consent has not been enabled.
-      const first = items[0];
-      try {
-        const context = await calendar.createContext(claims, { requestId: first.requestId, date: first.date, time: first.time,
-          destination: first.destination, caption: first.caption }, { assistantTrial: true, requireCalendar: true });
-        first.ticket = context.ticket;
-      } catch (e) { if (e.code === "edit_calendar_consent_required") fail("calendar_required", 409); throw e; }
+      const first = items.find(item => item.destination !== "download");
+      if (first) {
+        try {
+          const context = await calendar.createContext(claims, { requestId: first.requestId, date: first.date, time: first.time,
+            destination: first.destination, caption: first.caption }, { assistantTrial: true, requireCalendar: true });
+          first.ticket = context.ticket;
+        } catch (e) { if (e.code === "edit_calendar_consent_required") fail("calendar_required", 409); throw e; }
+      }
       fs.writeFileSync(path.join(folder(owner), id + "-logo.png"), logo, { flag: "wx", mode: 0o600 });
       const claimCopy = Object.fromEntries(["whatsapp", "sub", "company_id", "token_version", "iss", "aud", "jti"].map(k => [k, claims[k]]));
       s.campaigns.push({ id, draftId: d.id, draftVersion: d.version, confirmationHash, items, claims: claimCopy,
@@ -463,6 +512,17 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   async function submit(owner, campaign, item) {
     const s = load(owner), live = s.campaigns.find(c => c.id === campaign.id), row = live?.items.find(i => i.id === item.id);
     if (!row || row.state === "sent") return;
+    if (row.destination === "download") {
+      if (!privateMedia || row.ticket) fail("private_download_unavailable", 503);
+      const input = { owner, row, clientRequest: live.clientRequest,
+        photos: sourceIds(row).map(id => fs.readFileSync(path.join(folder(owner), id + ".png"))),
+        logo: fs.readFileSync(path.join(folder(owner), campaign.id + "-logo.png")) };
+      privateMedia.reserve(owner, [row]);
+      const receipt = await privateMedia.submit(input);
+      const next = load(owner), target = next.campaigns.find(c => c.id === campaign.id).items.find(i => i.id === row.id);
+      target.state = "sent"; target.receipt = receipt; save(owner, next);
+      return;
+    }
     if (!row.ticket) {
       const result = await calendar.createContext(campaign.claims, { requestId: row.requestId, date: row.date, time: row.time, destination: row.destination, caption: row.caption }, { assistantTrial: true, requireCalendar: true });
       row.ticket = result.ticket; save(owner, s);
@@ -546,10 +606,15 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
         let raw; try { raw = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
         for (const campaign of raw.campaigns || []) {
           const cloud = campaign.status === RENDER_STORY_QUEUED;
-          if (campaign.status !== "queued" && !cloud) continue;
+          const download = campaign.status === PRIVATE_DOWNLOAD_QUEUED;
+          if (campaign.status !== "queued" && !cloud && !download) continue;
           const owner = campaign.claims?.whatsapp;
           if (typeof owner !== "string" || path.basename(folder(owner)) !== dir.name || busy.has(owner)) continue;
-          if (cloud) {
+          if (download) {
+            if (!privateMedia?.canProduce("image") || privateRunning) continue;
+            privateRunning = true;
+            processCampaign(owner, campaign).catch(() => {}).finally(() => { privateRunning = false; });
+          } else if (cloud) {
             // Ordinary orders continue through their existing desktop dispatcher
             // while the separate internal image generation waits for the API.
             if (!renderStoryOrders || renderStoryRunning) continue;
@@ -563,6 +628,6 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   function start() { welcomeArt?.start(); timer = setInterval(() => processPending().catch(() => {}), 15000); timer.unref(); queueMicrotask(() => processPending().catch(() => {})); }
   function close() { welcomeArt?.close(); stopped = true; if (timer) clearInterval(timer); }
   return { state, upload, photo, message, confirm, report, preview, startPreview, previewImage, previewDownloaded,
-    resultImages, resultThumbnail, processPending, start, close };
+    resultImages, resultThumbnail, resultDownload, processPending, start, close };
 }
 module.exports = { createAssistantService, outputSchema, MODELS, MODEL };
