@@ -33,6 +33,10 @@ const hash = value => crypto.createHash("sha256").update(value).digest("hex");
 const fail = (code, statusCode = 409) => { throw Object.assign(new Error(code), { code: "assistant_" + code, statusCode }); };
 const text = (s, max) => typeof s === "string" && s.trim().length <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s) ? s.trim().normalize("NFC") : fail("input_invalid", 400);
 const fields = (v, names) => { if (!v || Object.getPrototypeOf(v) !== Object.prototype || Object.keys(v).some(k => !names.includes(k))) fail("input_invalid", 400); };
+const freePreviewAvailable = f => f.preview?.status === "available" &&
+  (!f.connected && !(f.downloadImages || f.downloadVideos) || (f.images === 0 && f.videos === 0));
+const freePreviewDraftReply = hasLogo => hasLogo ? "Sua arte está preparada. Toque em Criar arte grátis."
+  : "Sua arte está preparada. Toque em Adicionar logo para criar.";
 const outputSchema = { type: "object", additionalProperties: false, required: ["reply", "photoDescriptions", "items"], properties: {
   reply: { type: "string", maxLength: 120 }, photoDescriptions: { type: "array", items: { type: "object", additionalProperties: false,
     required: ["photoId", "description"], properties: { photoId: { type: "string" }, description: { type: "string" } } } },
@@ -348,7 +352,9 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       if (restart || s.draft?.items?.length) {
         // Obtain the ordinary read-only view before writing the command receipt.
         const f = await facts(claims, privateDownloadsFor(androidVersion));
-        let reply = PENDING_NOTICE;
+        const pendingFreePreview = androidVersion === "128" && input.previewEnabled === true && freePreviewAvailable(f) &&
+          s.draft?.items?.some(item => item.kind === "image" && item.photoId);
+        let reply = pendingFreePreview ? freePreviewDraftReply(f.hasLogo) : PENDING_NOTICE;
         if (restart) {
           const cleared = clearUnsentPreparation(s, input.requestId, clock());
           reply = input.photoIds.length ? "Preparação reiniciada. Diga o que quer criar com as fotos que acabou de enviar."
@@ -381,8 +387,8 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
       }
       let preferredPhotoIds = input.photoIds.length ? input.photoIds : creativeContext.lastPhotoIds.length ? creativeContext.lastPhotoIds : s.draft?.items?.flatMap(sourceIds) || [];
       let photoComposition = compositionContext(msg, input.photoIds, preferredPhotoIds, s.draft);
-      const onlyPreview = input.previewEnabled === true && !helpOnly && f.preview?.status === "available" &&
-        (!f.connected && !(f.downloadImages || f.downloadVideos) || (f.images === 0 && f.videos === 0));
+      const onlyPreview = input.previewEnabled === true && !helpOnly && freePreviewAvailable(f);
+      const internalWelcomeDraft = onlyPreview && androidVersion === "128";
       const creation = onlyPreview ? { ...f, images: 1, storyImages: 0, videos: 0, standalone: 0 } : f;
       if (onlyPreview && photoComposition.mode === "separate") {
         preferredPhotoIds = preferredPhotoIds.slice(0, 1);
@@ -416,15 +422,27 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
           headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
           body: JSON.stringify({ model: MODEL, store: false, reasoning: { effort: "none" }, max_output_tokens: 6000,
             instructions: INSTRUCTIONS + helpGuide(f.storyPackage) + (f.privateDownloads ? " Neste app, a arte fica no chat para baixar por padrão. Data, hora e destino de publicação só aparecem ao tocar no ícone do Instagram da respectiva foto. Não peça conexão do Instagram para baixar." : "") +
-              (onlyPreview ? " O cliente pode criar uma imagem gratuita para baixar. Prepare no máximo uma imagem. Se pedir vídeo, diga que a primeira arte grátis é uma imagem. A arte exige a logo da empresa. Com hasLogo falso, oriente tocar em Adicionar logo depois de preparar o pedido; com logo, oriente tocar em Criar arte grátis. A arte grátis para baixar não exige Instagram, data ou horário." : ""),
+              (internalWelcomeDraft ? " A primeira arte grátis é uma imagem para baixar e não precisa de Instagram, data ou horário. Se houver foto e uma instrução clara de imagem, retorne um item image válido mesmo com hasLogo falso ou quando a instrução mencionar a logo. Prepare no máximo uma imagem. A logo é coletada pelo app depois de preparar o rascunho. Nunca peça para adicioná-la na resposta: o servidor orienta esse passo. Se pedirem vídeo, explique que a primeira arte grátis é uma imagem." :
+                onlyPreview ? " O cliente pode criar uma imagem gratuita para baixar. Prepare no máximo uma imagem. Se pedir vídeo, diga que a primeira arte grátis é uma imagem. A arte exige a logo da empresa. Com hasLogo falso, oriente tocar em Adicionar logo depois de preparar o pedido; com logo, oriente tocar em Criar arte grátis. A arte grátis para baixar não exige Instagram, data ou horário." : ""),
             input: [{ role: "user", content }], text: { format: { type: "json_schema", name: "company_assistant", strict: true, schema: outputSchema } } }) });
         const data = await response.json(); if (!response.ok || data.status && data.status !== "completed") fail("provider_unavailable", 503);
         const raw = (data.output || []).flatMap(v => v.content || []).filter(v => v.type === "output_text").map(v => v.text).join("");
-        const out = JSON.parse(raw), items = validateItems(helpOnly ? [] : out.items, s, creation, allowedPhotoIds,
+        const out = JSON.parse(raw);
+        const missingLogoReply = internalWelcomeDraft && !f.hasLogo && Array.isArray(out.items) && out.items.length === 0 &&
+          /(?:toque|clique)\s+em\s+adicionar\s+logo/i.test(out.reply);
+        // A simple visual request still needs a draft so Android can show the logo button.
+        // Requests with copy, pricing or a different media type require the model's structured interpretation.
+        if (missingLogoReply && input.photoIds.length === 1 && msg && msg.length <= 1000 &&
+            !/[\d"'“”]|\b(?:pre[çc]o|valor|reais|frase|texto|escrev\w*|legenda|v[ií]deo|reels?)\b/i.test(msg)) {
+          const [photoId] = input.photoIds;
+          out.items = [{ photoId, photoIds: [photoId], kind: "image", title: "Arte para baixar", caption: "",
+            imageText: null, segment: "auto", visualInstructions: msg, date: null, time: null, destination: "story" }];
+        }
+        const items = validateItems(helpOnly ? [] : out.items, s, creation, allowedPhotoIds,
           helpOnly ? { mode: "separate", photoIds: [] } : photoComposition);
-        const reply = onlyPreview && items.length ? (f.hasLogo ? "Sua arte está preparada. Toque em Criar arte grátis." :
-          "Sua arte está preparada. Toque em Adicionar logo para criar.") :
-          conciseReply(helpOnly && out.items?.length ? "Me diga qual tela ou mensagem aparece para eu orientar o próximo passo." : out.reply, items.length, f.privateDownloads);
+        const reply = onlyPreview && items.length ? freePreviewDraftReply(f.hasLogo) :
+          conciseReply(missingLogoReply ? "Adicione a logo em Mais > Perfil da empresa e envie a foto de novo." :
+            helpOnly && out.items?.length ? "Me diga qual tela ou mensagem aparece para eu orientar o próximo passo." : out.reply, items.length, f.privateDownloads);
         if (!reply) fail("provider_unavailable", 503);
         s = load(owner);
         const liveContext = ensureCreativeContext(s);

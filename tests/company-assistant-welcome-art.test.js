@@ -198,3 +198,73 @@ test("uncertain image generation is preserved across restart and makes no furthe
   await delay(50);
   assert.equal(calls, 1);
 });
+
+test("Android 128 keeps the attached free-art draft when the model only asks for a logo", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ia4tube-welcome-missing-logo-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const googleOwner = "google_synthetic_128";
+  const session = { whatsapp: googleOwner, company_id: googleOwner, token_version: 2 };
+  const rollout = createPromoRollout({ IA4TUBE_WELCOME_ART_ENABLED: "true",
+    IA4TUBE_WELCOME_ART_TEST_VERSION: "128", IA4TUBE_PROMO_PUBLIC_ENABLED: "false" },
+  { internalWelcomeRoot: path.join(root, "enrollment") });
+  const client = { ativo: true };
+  let chatCalls = 0, mediaCalls = 0, calendarWrites = 0;
+  const noMedia = () => { mediaCalls++; assert.fail("image generation is not authorized"); };
+  const noCalendar = () => { calendarWrites++; assert.fail("calendar must not receive a free-art draft"); };
+  const service = createAssistantService({
+    root: path.join(root, "chat"), welcomeArtRoot: path.join(root, "private"),
+    welcomeArtFor: rollout.welcomeArtFor, enrollWelcomeArtFor: rollout.enrollWelcomeArtFor,
+    apiKey: "synthetic-test-key", readClient: () => client,
+    profile: { get: () => ({ profile: { has_logo: false } }), logo: () => null },
+    calendar: { availability: async () => ({ availability: { canImage: false } }),
+      createContext: noCalendar, generateImageCaption: noCalendar },
+    observeConnection: async () => null, privateMedia: { canProduce: () => true },
+    fetchImpl: async () => {
+      chatCalls++;
+      return new Response(JSON.stringify({ status: "completed", usage: { input_tokens: 400, output_tokens: 100 },
+        output: [{ content: [{ type: "output_text", text: JSON.stringify({ items: [], photoDescriptions: [],
+          reply: "A arte grátis precisa da logo cadastrada. Toque em Adicionar logo para preparar o pedido." }) }] }] }));
+    },
+    welcomeArtFetch: noMedia, submitFetch: noMedia
+  });
+  assert.equal((await service.state(session, { androidVersion: "128" })).preview.status, "available");
+  const photoId = uuid();
+  const photo = await sharp({ create: { width: 64, height: 64, channels: 3, background: "blue" } }).png().toBuffer();
+  await service.upload(session, photoId, photo, "poste.png");
+  const input = { requestId: uuid(), message: "coloque o logo em cima de um poste", photoIds: [photoId], previewEnabled: true };
+  const state = await service.message(session, input, { androidVersion: "128" });
+  assert.ok(state.draft, "logo advice alone must not discard the free-art draft");
+  assert.equal(state.draft.clientRequest, input.message);
+  assert.equal(state.draft.items.length, 1);
+  assert.equal(state.draft.items[0].kind, "image");
+  assert.equal(state.draft.items[0].photoId, photoId);
+  assert.equal(state.messages.at(-1).text, "Sua arte está preparada. Toque em Adicionar logo para criar.");
+  assert.throws(() => service.startPreview(session, { draftId: state.draft.id, revision: state.draft.version, photoId }),
+    { code: "assistant_logo_required", statusCode: 422 });
+  const replay = await service.message(session, input, { androidVersion: "128" });
+  assert.deepEqual(replay.draft, state.draft);
+  assert.deepEqual(replay.messages, state.messages);
+  assert.equal(replay.preview.status, "available");
+  assert.equal(replay.campaigns.length, 0);
+  const repeated = await service.message(session, { ...input, requestId: uuid() }, { androidVersion: "128" });
+  assert.deepEqual(repeated.draft, state.draft);
+  assert.equal(repeated.messages.at(-1).text, state.messages.at(-1).text);
+  assert.equal(chatCalls, 1);
+
+  await t.test("a different preview request with a price is never recovered as a draft without the price", async () => {
+    const otherOwner = "google_synthetic_128_price";
+    const otherSession = { whatsapp: otherOwner, company_id: otherOwner, token_version: 2 };
+    assert.equal((await service.state(otherSession, { androidVersion: "128" })).preview.status, "available");
+    const otherPhotoId = uuid();
+    await service.upload(otherSession, otherPhotoId, photo, "oferta.png");
+    const withPrice = await service.message(otherSession, { requestId: uuid(), previewEnabled: true,
+      message: "coloque o logo em cima de um poste e escreva R$ 19,90", photoIds: [otherPhotoId] }, { androidVersion: "128" });
+    assert.equal(withPrice.draft, null);
+    assert.equal(withPrice.preview.status, "available");
+    assert.equal(withPrice.campaigns.length, 0);
+  });
+  assert.equal(chatCalls, 2);
+  assert.equal(calendarWrites, 0);
+  assert.equal(mediaCalls, 0);
+  assert.deepEqual(client, { ativo: true });
+});
