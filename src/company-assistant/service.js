@@ -22,7 +22,8 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{1
 const RECEIVER = "https://marcagrande-pedidos-wshgj6ugza-uc.a.run.app/orders";
 const MODELS = { image: "73f8a30b-6cb5-4f82-9e11-6e325941f590", video: "d0591ca4-1c6a-470a-9f78-57ba4d266b8c" };
 const MODEL = "gpt-6-luna";
-const PRIVATE_DOWNLOAD_VERSION = "127";
+const PRIVATE_DOWNLOAD_VERSIONS = new Set(["127", "128"]);
+const RESULT_VERSIONS = new Set(["125", "126", ...PRIVATE_DOWNLOAD_VERSIONS]);
 const PRIVATE_DOWNLOAD_QUEUED = "private_download_queued";
 const CAPABILITIES = Object.freeze({ imageFromPhoto: true, videoFromPhoto: true, videoSeconds: 10, combinePhotosOnRequest: true, maxCombinedPhotos: 4,
   uploadedFileTypes: ["image/jpeg", "image/png", "image/webp"], uploadVideo: false,
@@ -98,7 +99,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   storyPackageFor = () => storyQuota.LEGACY_STORY_PACKAGE, renderStoryOrders = null, resultResolver = null, privateMedia = null }) {
   const busy = new Set(), rates = new Map();
   let stopped = false, timer = null, running = false, renderStoryRunning = false, privateRunning = false;
-  const privateDownloadsFor = version => version === PRIVATE_DOWNLOAD_VERSION && privateMedia?.canProduce("image") === true;
+  const privateDownloadsFor = version => PRIVATE_DOWNLOAD_VERSIONS.has(version) && privateMedia?.canProduce("image") === true;
   const publicStatus = value => [RENDER_STORY_QUEUED, PRIVATE_DOWNLOAD_QUEUED].includes(value) ? "queued" : value;
   const results = resultResolver && createAssistantResults({ resolveImage: resultResolver, clock });
   const referrals = createReferralStore(root, listReferralPartners);
@@ -187,7 +188,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     return wire(s, f, referralFor(client, owner, beforeFirstConversation(s)));
   }
   function resultWindow(claims, androidVersion) {
-    if (!["125", "126", PRIVATE_DOWNLOAD_VERSION].includes(androidVersion) || !results) fail("results_unavailable", 404);
+    if (!RESULT_VERSIONS.has(androidVersion) || !results) fail("results_unavailable", 404);
     const { owner, client } = session(claims), s = load(owner);
     const messages = visibleMessages(s, referralFor(client, owner));
     const ids = new Set(messages.map(message => message.id));
@@ -201,11 +202,11 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
     const { owner, client, campaigns } = resultWindow(claims, androidVersion);
     const legacy = results.list(owner, client, campaigns.map(campaign => ({ ...campaign,
       items: campaign.items.filter(item => item.destination !== "download") })), { includeProcessing: androidVersion !== "125" });
-    return androidVersion === PRIVATE_DOWNLOAD_VERSION && privateMedia ? privateResultSet(legacy, privateMedia, owner, campaigns, clock()) : legacy;
+    return PRIVATE_DOWNLOAD_VERSIONS.has(androidVersion) && privateMedia ? privateResultSet(legacy, privateMedia, owner, campaigns, clock()) : legacy;
   }
   function resultThumbnail(claims, androidVersion, pedidoId) {
     const { owner, client, campaigns } = resultWindow(claims, androidVersion);
-    if (androidVersion === PRIVATE_DOWNLOAD_VERSION && privateMedia) {
+    if (PRIVATE_DOWNLOAD_VERSIONS.has(androidVersion) && privateMedia) {
       const result = privateResult(privateMedia, owner, campaigns, pedidoId, "image");
       if (result) return sharp(result.file, { limitInputPixels: 12_000_000, failOn: "error" })
         .resize(420, 600, { fit: "inside", withoutEnlargement: true }).flatten({ background: "#ffffff" }).jpeg({ quality: 82 }).toBuffer();
@@ -214,7 +215,7 @@ function createAssistantService({ root, readClient, profile, calendar, observeCo
   }
   function resultDownload(claims, androidVersion, pedidoId, kind) {
     const { owner, campaigns } = resultWindow(claims, androidVersion);
-    const result = androidVersion === PRIVATE_DOWNLOAD_VERSION && privateMedia && privateResult(privateMedia, owner, campaigns, pedidoId, kind);
+    const result = PRIVATE_DOWNLOAD_VERSIONS.has(androidVersion) && privateMedia && privateResult(privateMedia, owner, campaigns, pedidoId, kind);
     if (!result) fail("result_unavailable", 404);
     return result.file;
   }
