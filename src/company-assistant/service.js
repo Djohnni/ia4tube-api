@@ -22,7 +22,8 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{1
 const RECEIVER = "https://marcagrande-pedidos-wshgj6ugza-uc.a.run.app/orders";
 const MODELS = { image: "73f8a30b-6cb5-4f82-9e11-6e325941f590", video: "d0591ca4-1c6a-470a-9f78-57ba4d266b8c" };
 const MODEL = "gpt-6-luna";
-const WELCOME_DRAFT_VERSIONS = new Set(["128", "129"]);
+const WELCOME_OPTIONAL_LOGO_VERSIONS = new Set(["129", "130"]);
+const WELCOME_DRAFT_VERSIONS = new Set(["128", ...WELCOME_OPTIONAL_LOGO_VERSIONS]);
 const PRIVATE_DOWNLOAD_VERSIONS = new Set(["127", ...WELCOME_DRAFT_VERSIONS]);
 const RESULT_VERSIONS = new Set(["125", "126", ...PRIVATE_DOWNLOAD_VERSIONS]);
 const PRIVATE_DOWNLOAD_QUEUED = "private_download_queued";
@@ -37,7 +38,7 @@ const fields = (v, names) => { if (!v || Object.getPrototypeOf(v) !== Object.pro
 const freePreviewAvailable = f => f.preview?.status === "available" &&
   (!f.connected && !(f.downloadImages || f.downloadVideos) || (f.images === 0 && f.videos === 0));
 const freePreviewDraftReply = (hasLogo, androidVersion) => hasLogo ? "Sua arte está preparada. Toque em Criar arte grátis."
-  : androidVersion === "129" ? "Sua arte está preparada. Adicione sua logo ou continue sem ela."
+  : WELCOME_OPTIONAL_LOGO_VERSIONS.has(androidVersion) ? "Sua arte está preparada. Adicione sua logo ou continue sem ela."
   : "Sua arte está preparada. Toque em Adicionar logo para criar.";
 const outputSchema = { type: "object", additionalProperties: false, required: ["reply", "photoDescriptions", "items"], properties: {
   reply: { type: "string", maxLength: 120 }, photoDescriptions: { type: "array", items: { type: "object", additionalProperties: false,

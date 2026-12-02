@@ -86,7 +86,8 @@ test("photo instruction becomes a reviewable draft without creating an order",as
   const id=s.messages.find(m=>m.role==="assistant").id;assert.deepEqual(f.service.report(claims(),{messageId:id}),{ok:true});
 });
 
-for (const [version, kind] of [["127", "image"], ["127", "video"], ["128", "image"], ["128", "video"]]) test(`${version}: ${kind} can be requested privately without Instagram, a date or a calendar order`, async t => {
+for (const version of ["127", "128", "129", "130"])
+for (const kind of ["image", "video"]) test(`${version}: ${kind} can be requested privately without Instagram, a date or a calendar order`, async t => {
   const reserved=new Set(),produced=[];
   let enabled=true;
   const media={canProduce:()=>enabled,balances:()=>({sharedMonthly:false}),reserve:(owner,[item])=>{
