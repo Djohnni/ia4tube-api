@@ -46,7 +46,7 @@ test("internal Android Story is delivered once through ordinary admission, with 
   const photo = await sharp({create: { width: 80, height: 80, channels: 3, background: "teal" }}).png().toBuffer();
   const generated = await sharp({create: { width: 1024, height: 1536, channels: 3, background: "#2f3927" }}).png().toBuffer();
   let imageCalls = 0;
-  const renderStoryOrders = createRenderStoryOrders({
+  const renderOptions = {
     root: path.join(root, "image"), apiKey: "synthetic", ordersDir, calendar, readClient: owner => readClients()[owner],
     modelId: MODELS.image, clock: () => now, createImage: options => createRenderStoryImage({ ...options,
       fetchImpl: async (url, options) => {
@@ -58,18 +58,24 @@ test("internal Android Story is delivered once through ordinary admission, with 
         return new Response(JSON.stringify({ data: [{ b64_json: generated.toString("base64") }] }));
       },
     }),
-  });
+  };
+  const renderStoryOrders = createRenderStoryOrders(renderOptions);
   const oneStory = { kind: "image", destination: "story" };
   assert(renderStoryOrders.selects(owner, "121", [oneStory]));
   assert(renderStoryOrders.selects(owner, "122", [oneStory]));
   assert(renderStoryOrders.selects(owner, "123", [oneStory]));
+  assert(renderStoryOrders.selects(owner, "124", [oneStory]));
   assert(!renderStoryOrders.selects(owner, "120", [oneStory]));
-  assert(!renderStoryOrders.selects(owner, "124", [oneStory]));
-  assert(!renderStoryOrders.selects(owner, "0123", [oneStory]));
+  assert(!renderStoryOrders.selects(owner, "125", [oneStory]));
+  assert(!renderStoryOrders.selects(owner, "0124", [oneStory]));
   assert(!renderStoryOrders.selects(owner, undefined, [oneStory]));
-  assert(!renderStoryOrders.selects(other, "123", [oneStory]));
-  assert(!renderStoryOrders.selects(owner, "123", [{ ...oneStory, kind: "video" }]));
-  assert(!renderStoryOrders.selects(owner, "123", [oneStory, { ...oneStory, destination: "both" }]));
+  assert(!renderStoryOrders.selects(other, "124", [oneStory]));
+  assert(!renderStoryOrders.selects(owner, "124", [{ ...oneStory, kind: "video" }]));
+  assert(!renderStoryOrders.selects(owner, "124", [oneStory, { ...oneStory, destination: "both" }]));
+  const noKey = createRenderStoryOrders({ ...renderOptions, apiKey: "" });
+  const noPaidBalance = createRenderStoryOrders({ ...renderOptions, readClient: () => ({ ativo: true }) });
+  assert(!noKey.selects(owner, "124", [oneStory]));
+  assert(!noPaidBalance.selects(owner, "124", [oneStory]));
 
   const auth = { whatsapp: owner, sub: owner, company_id: owner, token_version: 2 };
   const photoId = randomUUID();
@@ -96,7 +102,7 @@ test("internal Android Story is delivered once through ordinary admission, with 
   const draft = (await assistant.message(auth, { requestId: randomUUID(), message: "Crie uma arte para meu espresso", photoIds: [photoId] })).draft;
   const confirmation = { draftId: draft.id, version: draft.version, confirmed: true, items: draft.items.map(({ id, date, time, destination }) =>
     ({ id, date, time, destination, kind: "image" })) };
-  const accepted = await assistant.confirm(auth, confirmation, { androidVersion: "123" });
+  const accepted = await assistant.confirm(auth, confirmation, { androidVersion: "124" });
   assert.equal(accepted.status, "queued");
   let campaign;
   for (let repeat = 0; repeat < 80; repeat++) {
