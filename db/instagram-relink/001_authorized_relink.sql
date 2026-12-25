@@ -43,6 +43,17 @@ BEGIN
     AND k.expires_at>CURRENT_TIMESTAMP AND c.expires_at=k.expires_at;
   IF NOT FOUND OR account_key IS NULL THEN RETURN false; END IF;
 
+  -- A connection that served another profile has independent callback history.
+  IF EXISTS (
+    SELECT 1 FROM ia4tube_social.social_meta_subject_mappings
+    WHERE company_id=destination AND provider='instagram' AND connection_id=new_connection
+      AND subject_digest<>subject
+  ) OR EXISTS (
+    SELECT 1 FROM ia4tube_social.social_external_accounts
+    WHERE company_id=destination AND provider='instagram' AND connection_id=new_connection
+      AND external_id<>account_key
+  ) THEN RETURN false; END IF;
+
   -- The owner has the same narrow global SELECT policy as the existing
   -- Meta resolver. Never expose the previous tenant, subject or account.
   SELECT * INTO prior FROM ia4tube_social.social_meta_subject_mappings

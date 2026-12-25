@@ -91,6 +91,12 @@ module.exports = async function scenario({runtime,migration,admin,database}) {
     await db("UPDATE ia4tube_social.social_oauth_transactions SET consumed_at=now() WHERE id=$1",[b.o]);
     await deny(await tenant(a.subject,id()));
     await check(a,"disconnected",1,1);
+    mark="do not mix prior destination profiles";
+    const reused=await mirror(a);
+    await db("INSERT INTO ia4tube_social.social_meta_subject_mappings (company_id,provider,subject_digest,digest_version,user_id,connection_id) VALUES($1,'instagram',$2,'hmac-sha256-app-secret-v1',$3,$4)",[reused.co,digest(),reused.u,reused.c]);
+    await assert.rejects(()=>reused.activate());
+    await check(reused,"authorization_pending",1,0);
+    await check(a,"disconnected",1,1);
     mark="hold the old connection lock";
     const lock=await admin.connect();
     try{
