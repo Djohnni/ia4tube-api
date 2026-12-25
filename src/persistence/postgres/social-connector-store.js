@@ -1443,6 +1443,57 @@ async function upsertProfessionalAccount(client, context, connectionId, account)
   if (!result.rows?.[0]) connectorFail("active_connection_exists");
 }
 
+async function saveActivationMapping(client, context, connectionId, credentialId, activation) {
+  const { subjectMapping, grantedScopes } = activation;
+  const canClaim = context.provider === "instagram" &&
+    subjectMapping.digestVersion === "hmac-sha256-app-secret-v1" &&
+    PUBLICATION_SCOPES.every(scope => grantedScopes?.includes(scope));
+
+  // Keep the new account and credential in this transaction. Only the exact
+  // cross-company conflict can delegate the ownership decision to PostgreSQL.
+  if (canClaim) await client.query("SAVEPOINT instagram_subject_mapping");
+  try {
+    const mapped = await client.query(
+      [
+        "INSERT INTO ia4tube_social.social_meta_subject_mappings (",
+        " company_id,provider,subject_digest,digest_version,",
+        " user_id,connection_id,status",
+        ") VALUES ($1,$2,$3,$4,$5,$6,'active')",
+        "ON CONFLICT (company_id,provider,subject_digest)",
+        "DO UPDATE SET user_id=EXCLUDED.user_id,",
+        " connection_id=EXCLUDED.connection_id,status='active',",
+        " revoked_at=NULL,updated_at=CURRENT_TIMESTAMP,",
+        " revision=social_meta_subject_mappings.revision+1",
+        "RETURNING subject_digest"
+      ].join("\n"),
+      [
+        context.companyId,
+        context.provider,
+        subjectMapping.subjectDigest,
+        subjectMapping.digestVersion,
+        context.userId,
+        connectionId
+      ]
+    );
+    if (mapped.rowCount !== 1) connectorFail("idempotency_conflict");
+  } catch (error) {
+    if (!canClaim || error?.code !== "23505" || error.schema !== "ia4tube_social" ||
+        error.table !== "social_meta_subject_mappings" ||
+        error.constraint !== "social_meta_subject_mappings_subject_global_unique") {
+      throw error;
+    }
+    await client.query("ROLLBACK TO SAVEPOINT instagram_subject_mapping");
+    const result = await client.query(
+      "SELECT ia4tube_instagram_relink.claim($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::text) AS claimed",
+      [context.companyId, context.userId, connectionId, credentialId, subjectMapping.subjectDigest]
+    );
+    if (result?.rows?.length !== 1 || result.rows[0]?.claimed !== true) {
+      connectorFail("idempotency_conflict");
+    }
+  }
+  if (canClaim) await client.query("RELEASE SAVEPOINT instagram_subject_mapping");
+}
+
 async function replaceGrantedScopes(
   client,
   context,
@@ -2111,29 +2162,7 @@ function createPostgresConnectorStore(options = {}) {
                   activation.subjectMapping.subjectDigest
                 ]
               );
-              const mapped = await client.query(
-                [
-                  "INSERT INTO ia4tube_social.social_meta_subject_mappings (",
-                  " company_id,provider,subject_digest,digest_version,",
-                  " user_id,connection_id,status",
-                  ") VALUES ($1,$2,$3,$4,$5,$6,'active')",
-                  "ON CONFLICT (company_id,provider,subject_digest)",
-                  "DO UPDATE SET user_id=EXCLUDED.user_id,",
-                  " connection_id=EXCLUDED.connection_id,status='active',",
-                  " revoked_at=NULL,updated_at=CURRENT_TIMESTAMP,",
-                  " revision=social_meta_subject_mappings.revision+1",
-                  "RETURNING subject_digest"
-                ].join("\n"),
-                [
-                  context.companyId,
-                  context.provider,
-                  activation.subjectMapping.subjectDigest,
-                  activation.subjectMapping.digestVersion,
-                  context.userId,
-                  clean.id
-                ]
-              );
-              if (mapped.rowCount !== 1) connectorFail("idempotency_conflict");
+              await saveActivationMapping(client, context, clean.id, credential.id, activation);
             }
             await replaceGrantedScopes(
               client,

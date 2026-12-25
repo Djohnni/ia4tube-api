@@ -161,12 +161,14 @@ function createPostgresMetaComplianceRepository(options = {}) {
 
   function cleanExecutionInput(input) {
     if (!input || typeof input !== "object" || Array.isArray(input)) fail();
+    const hasIssuedAt = Object.hasOwn(input, "issuedAt");
     const keys = Object.keys(input).sort();
     const expected = [
       "candidateConfirmationCode",
       "companyId",
       "connectionId",
       "eventKey",
+      ...(hasIssuedAt ? ["issuedAt"] : []),
       "kind",
       "occurredAt",
       "provider",
@@ -187,6 +189,7 @@ function createPostgresMetaComplianceRepository(options = {}) {
       userId: uuid(input.userId),
       connectionId: uuid(input.connectionId),
       subjectDigest: sha256(input.subjectDigest),
+      issuedAt: hasIssuedAt ? canonicalTimestamp(input.issuedAt) : null,
       occurredAt: canonicalTimestamp(input.occurredAt),
       candidateConfirmationCode: confirmationCode(
         input.candidateConfirmationCode
@@ -254,10 +257,19 @@ function createPostgresMetaComplianceRepository(options = {}) {
 
           const mapping = await client.query(
             [
-              "SELECT user_id,connection_id,status",
-              "FROM ia4tube_social.social_meta_subject_mappings",
+              "SELECT user_id,connection_id,status,",
+              " CASE WHEN EXISTS (",
+              "   SELECT 1 FROM ia4tube_social.social_audit_events AS receipt",
+              "   WHERE receipt.company_id=mapping.company_id",
+              "     AND receipt.connection_id=mapping.connection_id",
+              "     AND receipt.provider=mapping.provider",
+              "     AND receipt.action='social.instagram.relink_received'",
+              "     AND receipt.outcome='succeeded'",
+              "     AND receipt.occurred_at=mapping.created_at",
+              " ) THEN mapping.created_at END AS relinked_at",
+              "FROM ia4tube_social.social_meta_subject_mappings AS mapping",
               "WHERE company_id=$1 AND provider=$2 AND subject_digest=$3",
-              "FOR UPDATE"
+              "FOR UPDATE OF mapping"
             ].join("\n"),
             [input.companyId, input.provider, input.subjectDigest]
           );
@@ -269,6 +281,16 @@ function createPostgresMetaComplianceRepository(options = {}) {
             !["active", "revoked"].includes(mappingRow.status)
           ) {
             fail("meta_subject_mapping_invalid", 503);
+          }
+
+          // Meta supplies only whole seconds. A request in the same second
+          // can concern the new grant and must still be honored.
+          let predatesRelink = false;
+          if (mappingRow.relinked_at != null) {
+            const receivedMs = new Date(mappingRow.relinked_at).getTime();
+            if (!input.issuedAt || !Number.isFinite(receivedMs)) fail();
+            predatesRelink = Math.floor(Date.parse(input.issuedAt) / 1000) <
+              Math.floor(receivedMs / 1000);
           }
 
           await client.query(
@@ -298,52 +320,59 @@ function createPostgresMetaComplianceRepository(options = {}) {
             ]
           );
 
-          const deleted = await client.query(
-            [
-              "DELETE FROM ia4tube_social.social_encrypted_credentials",
-              "WHERE company_id=$1 AND provider=$2",
-              " AND credential_type IN ('instagram_user_access_token','access_token')",
-              " AND (",
-              "   connection_id=$3 OR oauth_transaction_id IN (",
-              "     SELECT oauth.id",
-              "     FROM ia4tube_social.social_oauth_transactions AS oauth",
-              "     WHERE oauth.company_id=$1 AND oauth.provider=$2",
-              "       AND oauth.connection_id=$3",
-              "   )",
-              " )",
-              "RETURNING id"
-            ].join("\n"),
-            [input.companyId, input.provider, input.connectionId]
-          );
-          const deletedCount = Number(deleted.rowCount || 0);
-          if (!Number.isSafeInteger(deletedCount) || deletedCount < 0) fail();
-          const detailsCode = deletedCount > 0
-            ? "credential_material_deleted"
-            : "credential_material_absent";
+          // A successful transfer already purged the old grant. Record the
+          // outcome and confirmation without revoking the new grant.
+          let deletedCount = 0;
+          if (!predatesRelink) {
+            const deleted = await client.query(
+              [
+                "DELETE FROM ia4tube_social.social_encrypted_credentials",
+                "WHERE company_id=$1 AND provider=$2",
+                " AND credential_type IN ('instagram_user_access_token','access_token')",
+                " AND (",
+                "   connection_id=$3 OR oauth_transaction_id IN (",
+                "     SELECT oauth.id",
+                "     FROM ia4tube_social.social_oauth_transactions AS oauth",
+                "     WHERE oauth.company_id=$1 AND oauth.provider=$2",
+                "       AND oauth.connection_id=$3",
+                "   )",
+                " )",
+                "RETURNING id"
+              ].join("\n"),
+              [input.companyId, input.provider, input.connectionId]
+            );
+            deletedCount = Number(deleted.rowCount || 0);
+            if (!Number.isSafeInteger(deletedCount) || deletedCount < 0) fail();
 
-          await client.query(
-            [
-              "UPDATE ia4tube_social.social_connections",
-              "SET status='revoked',revoked_at=CURRENT_TIMESTAMP,",
-              " disconnected_at=NULL,updated_at=CURRENT_TIMESTAMP,",
-              " revision=revision+1",
-              "WHERE company_id=$1 AND id=$2 AND provider=$3",
-              " AND status <> 'revoked'"
-            ].join("\n"),
-            [input.companyId, input.connectionId, input.provider]
-          );
+            await client.query(
+              [
+                "UPDATE ia4tube_social.social_connections",
+                "SET status='revoked',revoked_at=CURRENT_TIMESTAMP,",
+                " disconnected_at=NULL,updated_at=CURRENT_TIMESTAMP,",
+                " revision=revision+1",
+                "WHERE company_id=$1 AND id=$2 AND provider=$3",
+                " AND status <> 'revoked'"
+              ].join("\n"),
+              [input.companyId, input.connectionId, input.provider]
+            );
 
-          await client.query(
-            [
-              "UPDATE ia4tube_social.social_meta_subject_mappings",
-              "SET status='revoked',",
-              " revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP),",
-              " updated_at=CURRENT_TIMESTAMP,revision=revision+1",
-              "WHERE company_id=$1 AND provider=$2 AND subject_digest=$3",
-              " AND status='active'"
-            ].join("\n"),
-            [input.companyId, input.provider, input.subjectDigest]
-          );
+            await client.query(
+              [
+                "UPDATE ia4tube_social.social_meta_subject_mappings",
+                "SET status='revoked',",
+                " revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP),",
+                " updated_at=CURRENT_TIMESTAMP,revision=revision+1",
+                "WHERE company_id=$1 AND provider=$2 AND subject_digest=$3",
+                " AND status='active'"
+              ].join("\n"),
+              [input.companyId, input.provider, input.subjectDigest]
+            );
+          }
+          const detailsCode = predatesRelink
+            ? "pre_relink_material_absent"
+            : deletedCount > 0
+              ? "credential_material_deleted"
+              : "credential_material_absent";
 
           await client.query(
             [

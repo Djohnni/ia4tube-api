@@ -177,6 +177,7 @@ function createMetaComplianceService(options = {}) {
         userId,
         connectionId,
         subjectDigest: mapping.subjectDigest,
+        issuedAt: verified.issuedAt,
         occurredAt: new Date(nowMs).toISOString(),
         candidateConfirmationCode
       })
