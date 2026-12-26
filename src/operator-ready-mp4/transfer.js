@@ -100,17 +100,23 @@ async function transfer({ service, context, filePath, sha256, sizeBytes, key }) 
         await sendPart(service, context, uploadId, index + 1, bytes, digest);
       }
     }
-    // The ready-video facade already polls. Retry only its same immutable inspection once.
+    // A durable, owner-bound "verifying" upload is eligible for an intention,
+    // never proof of publication. The existing submission worker will not
+    // start preparation until the upload inspector confirms the source hash.
     for (let attempt = 0; attempt < 2 && ["uploading", "verifying"].includes(row.state); attempt++) {
       assertAdmission(service, context);
       try {
         row = await upload.complete(context, { uploadId });
         validate(row);
       } catch (error) {
-        if (error.code !== "import_verification_pending" || attempt > 0) throw error;
+        if (error.code !== "import_verification_pending") throw error;
+        row = await upload.status(context, {uploadId});
+        validate(row);
+        if (row.state === "verifying") return { uploadId, assetId };
+        if (row.state !== "uploaded" && attempt > 0) throw error;
       }
     }
-    if (row.state === "verifying") fail("import_verification_pending");
+    if (row.state === "verifying") return { uploadId, assetId };
     if (row.state === "created") fail("import_transfer_busy", 409);
     if (row.state !== "uploaded" || row.verification?.sha256 !== sha256 ||
         row.verification.sizeBytes !== sizeBytes || row.verification.mimeType !== "video/mp4") {

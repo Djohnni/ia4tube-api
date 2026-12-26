@@ -62,8 +62,25 @@ async function fixture(t, bytes = Buffer.from("synthetic-video-bytes")) {
       return ack;
     } } };
   const input = { service, context, filePath, key: "op_u_" + hash("synthetic-operation"), sha256: hash(bytes), sizeBytes: bytes.length };
-  return { input, service, root, stats, snapshot: () => store.snapshotForTest(context.companyId) };
+  return { input, service, root, stats, inspector, original, snapshot: () => store.snapshotForTest(context.companyId) };
 }
+
+test("a slow durable inspection is allowed to proceed only as a pending intention", async t => {
+  const { input, service, stats, snapshot, inspector, original } = await fixture(t);
+  const ready = inspector.getInspection, complete = service.upload.complete;
+  inspector.getInspection = async ({ticketId}) => ({ticketId, state:"pending"});
+  service.upload.complete = original.complete.bind(original);
+  const ids = await transfer(input);
+  const row = snapshot().uploads[ids.uploadId];
+  assert.deepEqual(ids,{uploadId:row.uploadId,assetId:row.assetId});
+  assert.equal(row.state,"verifying");
+  assert.equal(Object.keys(snapshot().prepareOutbox).length,0);
+  inspector.getInspection = ready;
+  service.upload.complete = complete;
+  assert.deepEqual(await transfer(input),ids);
+  assert.equal(stats.writes,1);
+  assert.equal(snapshot().uploads[ids.uploadId].state,"uploaded");
+});
 
 test("multipart upload resumes after a lost ACK and repeated calls reuse one verified object", async t => {
   const bytes = Buffer.concat([Buffer.alloc(LIMITS.chunkBytes, 17), Buffer.from("final part")]);
