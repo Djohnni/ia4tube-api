@@ -27,6 +27,16 @@ function isAuthenticatedSocialPrincipal(value) {
 }
 
 function createSocialAuthAdapter(identityConfig = {}) {
+  // Separate one-use, scoped operator capability. Never a JWT or a client login.
+  function fromVerifiedOperatorReel(grant) {
+    if (!require("../operator-ready-mp4/service").consume(grant)) {
+      postgresFail("social_authenticated_principal_invalid", "Operador não autorizado.");
+    }
+    const principal = Object.freeze({ companyId: grant.companyId, userId: grant.userId,
+      tokenVersion: null, issuer: "ia4tube-operator", audience: "operator_ready_reel", subject: grant.requestId });
+    AUTHENTICATED_SOCIAL_PRINCIPALS.add(principal);
+    return principal;
+  }
   function fromVerifiedCalendarSubmission(grant) {
     if (!require("./calendar/grants").isVerifiedCalendarSubmission(grant)) {
       postgresFail("social_authenticated_principal_invalid", "Principal delegado recusado.");
@@ -109,6 +119,7 @@ function createSocialAuthAdapter(identityConfig = {}) {
   }
 
   return Object.freeze({
+    fromVerifiedOperatorReel,
     fromVerifiedCalendarSubmission,
     fromVerifiedCalendarGrant,
     fromAuthenticatedOAuthState,

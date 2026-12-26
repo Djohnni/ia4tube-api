@@ -143,6 +143,7 @@ function createProductionSocialIntegration(options = {}) {
   const enabled = env.SOCIAL_PERSISTENCE_ENABLED === "true";
   let mounted = null, runtime = null, initialization = null, visualReturn = null;
   let tenantProvisioning = null, mediaPilot = null, readyVideo = null, closePromise = null;
+  let operatorDependencies = null;
   async function afterAuthentication(owner) {
     // The disabled path must not read product records, initialize dependencies,
     // derive an identity or open a pool. Session issuance remains unchanged.
@@ -183,6 +184,10 @@ function createProductionSocialIntegration(options = {}) {
           mediaPilot = await require("./calendar/imports/production-pilot").createProductionMediaPilot({env,tenantPool:ports.pool,logger:dependencies.logger});
           if (mediaPilot && dependencies.importsRuntimeFactory !== undefined) refuse("calendar_media_pilot_factory_conflict");
           readyVideo = await initializeProductionReadyVideo({ env, ports, dependencies });
+          if (readyVideo) operatorDependencies = {
+            readClients: dependencies.readClients,
+            ports: { identity: ports.identity, auth: ports.auth, config: ports.config, connectorStore: ports.connectorStore }
+          };
           if (readyVideo) return require("./calendar").createProductionCalendar({ ...dependencies, reviewerMedia: mediaSurface.media,
             importsRuntimeFactory: readyVideo.factory, onImportsUnavailable: readyVideo.onImportsUnavailable }, ports);
           return require("./calendar").createProductionCalendar(mediaPilot ? {...dependencies,reviewerMedia:mediaSurface.media,importsRuntimeFactory:mediaPilot.factory} :
@@ -267,6 +272,7 @@ function createProductionSocialIntegration(options = {}) {
   function close() {
     if (closePromise) return closePromise;
     mounted = null;
+    operatorDependencies = null;
     closePromise = closeProductionResources([
       ...(readyVideo ? [async () => { const video = readyVideo; readyVideo = null; await video.close(); }] : []),
       async () => { if (mediaPilot) { const pilot = mediaPilot; mediaPilot = null; await pilot.close(); } },
@@ -277,6 +283,12 @@ function createProductionSocialIntegration(options = {}) {
     return closePromise;
   }
   return Object.freeze({ enabled, reason: enabled ? null : PREPARATION_INCOMPLETE,
+    async operatorReel(action, details) {
+      if (!mounted || !runtime || !readyVideo || !operatorDependencies) {
+        throw Object.assign(new Error("op_unavailable"), {code: "op_unavailable", statusCode: 503});
+      }
+      return require("../operator-ready-mp4/service").execute({ ...operatorDependencies, runtime, env }, action, details);
+    },
     async privateMediaMiddleware(req, res, next) {
       if (!String(req.url || "").startsWith("/internal/calendar-media/")) return next();
       noStore(res);

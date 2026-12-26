@@ -4214,6 +4214,10 @@ const editCalendarService = createEditCalendarService({ dataDir: DATA_DIR, plann
   },
   recordFreeArtUse: ({ owner, planningId, ipIdentity }) => Boolean(recordFreeArtIpLock(null,
     { whatsapp: owner, pedidoId: planningId, context: "planejamento_mensal", ipIdentity })) });
+app.use("/bot/empresa/videos-prontos", require("./src/operator-ready-mp4/router").createOperatorVideoRouter({
+  authenticate: botRunnerAuth, admin: isBotAdmin, tmp: TMP_UPLOADS_DIR,
+  execute: (action, details) => productionSocialIntegration.operatorReel(action, details)
+}));
 app.use(createEditCalendarRouter({ authenticate: auth, botAuthenticate: botRunnerAuth, isBotAdmin,
   service: editCalendarService, freeArtPolicy: getFreeArtIpLockStatus,
   availabilityAuthenticate: productionSession.authenticate, freeArtReadPolicy: observeFreeArtIpLock,
